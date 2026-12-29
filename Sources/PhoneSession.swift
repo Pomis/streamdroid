@@ -34,7 +34,8 @@ final class PhoneSession {
     #endif
 
     @ObservationIgnored private var link: ServerLink?
-    @ObservationIgnored private var audio: AudioStream?
+    @ObservationIgnored private let macSound = SoundSource()
+    @ObservationIgnored private let recordedSound = SoundSource()
     @ObservationIgnored private let tap = RecorderTap()
     @ObservationIgnored private let controlQueue = DispatchQueue(label: "streamdroid.control")
     @ObservationIgnored private var run = 0
@@ -42,7 +43,7 @@ final class PhoneSession {
     @ObservationIgnored private var noticeID = 0
     @ObservationIgnored private var copyRequested: Date?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
-    @ObservationIgnored private var pendingDrops: [(file: URL, cleanup: URL?)] = []
+    @ObservationIgnored private var pendingDrops: [(file: URL, folder: String, cleanup: URL?)] = []
     @ObservationIgnored private var transferTask: Task<Void, Never>?
 
     /// Everything that comes from the Mac's keyboard goes through here.
@@ -113,8 +114,8 @@ final class PhoneSession {
         }
         typing.clear()
         stopRecording()
-        audio?.stop()
-        audio = nil
+        macSound.stop()
+        recordedSound.stop()
         link?.close()
         link = nil
     }
@@ -215,48 +216,62 @@ final class PhoneSession {
     // MARK: Sound
 
     func toggleSound() {
-        if let audio {
-            self.audio = nil
-            audio.stop()
-            hasSound = false
-            onChange()
-            return
-        }
-        let serial = device.serial, run = run
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result {
-                try AudioStream(serial: serial) {
-                    DispatchQueue.main.async {
-                        self?.audio = nil
-                        self?.hasSound = false
-                        self?.onChange()
-                    }
-                }
+        hasSound.toggle()
+        updateSound()
+        onChange()
+    }
+
+    func toggleRecordedSound() {
+        RecordedSound.toggle()
+        updateSound()
+    }
+
+    private var recordsSound: Bool { RecordedSound.isOn && device.sharesSound }
+
+    /// Starts and stops the sound to match what is wanted now. The Mac plays
+    /// what the phone would play, at the phone's volume. A recording gets its
+    /// own copy at full volume, or shares the Mac's before Android 13.
+    private func updateSound() {
+        let tap = tap, serial = device.serial, both = device.playsWhileSharing
+        let record: @Sendable (Data, Int64) -> Void = { tap.recorder?.append(sound: $0, pts: $1) }
+        let nowhere: @Sendable (Data, Int64) -> Void = { _, _ in }
+        let recording = isRecording && recordsSound && (both || !hasSound)
+        if !recording { recordedSound.stop() }
+        if hasSound {
+            macSound.start(serial: serial, plays: true, phoneKeepsPlaying: false,
+                           onSound: both ? nowhere : record) { [weak self] error in
+                guard let self else { return }
+                self.hasSound = false
+                if let error { self.show(Notice(text: error.localizedDescription)) }
+                self.updateSound()
+                self.onChange()
             }
-            DispatchQueue.main.async {
-                switch result {
-                case let .success(audio):
-                    guard let self, self.run == run, self.audio == nil else { return audio.stop() }
-                    self.audio = audio
-                    self.hasSound = true
-                    self.onChange()
-                case let .failure(error): self?.show(Notice(text: error.localizedDescription))
-                }
+        } else {
+            macSound.stop()
+        }
+        if recording {
+            recordedSound.start(serial: serial, plays: false, phoneKeepsPlaying: both, onSound: record) {
+                [weak self] _ in
+                self?.show(Notice(text: "The phone stopped sharing its sound. The recording goes on without it."))
             }
         }
     }
 
     // MARK: Captures
 
+    private static func timestamp() -> String {
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        return date.string(from: Date())
+    }
+
     private func captureURL(_ type: String) -> URL {
         let folder = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StreamDroid", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let date = DateFormatter()
-        date.locale = Locale(identifier: "en_US_POSIX")
-        date.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         let name = device.name.replacingOccurrences(of: "/", with: "-")
-        return folder.appendingPathComponent("\(name) \(date.string(from: Date())).\(type)")
+        return folder.appendingPathComponent("\(name) \(Self.timestamp()).\(type)")
     }
 
     /// Full resolution and lossless, straight from the phone, not a video frame.
@@ -286,8 +301,19 @@ final class PhoneSession {
     func toggleRecording() {
         if isRecording { return stopRecording() }
         guard state == .live else { return }
-        tap.recorder = Recorder(base: captureURL("mp4"))
+        tap.recorder = Recorder(base: captureURL("mp4"), hasSound: recordsSound, onFailure: { [weak self] recorder in
+            DispatchQueue.main.async {
+                guard let self, self.tap.recorder === recorder else { return }
+                self.stopRecording()
+            }
+        }, requestFrame: { [weak self] recorder in
+            DispatchQueue.main.async {
+                guard let self, self.tap.recorder === recorder else { return }
+                self.send(.resetVideo)
+            }
+        })
         isRecording = true
+        updateSound()
         // A recording has to begin on a full frame, so ask for a new one.
         send(.resetVideo)
         onChange()
@@ -297,25 +323,49 @@ final class PhoneSession {
         guard let recorder = tap.recorder else { return }
         tap.recorder = nil
         isRecording = false
+        updateSound()
         onChange()
-        recorder.stop { [weak self] files in
+        recorder.stop { [weak self] output in
             DispatchQueue.main.async {
-                self?.show(files.isEmpty
-                    ? Notice(text: "Nothing was recorded")
-                    : Notice(text: "Recording saved", file: files[0]))
+                let file = output.files.first
+                let message: String
+                switch output.failure {
+                case .tooSlow:
+                    message = file == nil ? "Recording couldn’t keep up." : "Recording stopped early. Part saved."
+                case .cannotSave:
+                    message = file == nil ? "Could not save the recording." : "Only part of the recording was saved."
+                case nil:
+                    message = file == nil ? "Nothing was recorded" : "Recording saved"
+                }
+                self?.show(Notice(text: message, file: file))
             }
         }
     }
 
     // MARK: Files
 
-    func receive(files: [URL], cleanupDirectory: URL? = nil) {
+    private nonisolated static let downloads = "/sdcard/Download"
+
+    /// A picture from the Mac's clipboard. Android's clipboard only takes text
+    /// from here, so the picture goes to the gallery, as the newest one.
+    func receive(picture: Data) {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("streamdroid-\(UUID().uuidString)", isDirectory: true)
+        let file = folder.appendingPathComponent("Pasted \(Self.timestamp()).png")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try picture.write(to: file)
+        } catch { return show(Notice(text: error.localizedDescription)) }
+        receive(files: [file], folder: "/sdcard/Pictures/StreamDroid", cleanupDirectory: folder)
+    }
+
+    func receive(files: [URL], folder: String = "/sdcard/Download", cleanupDirectory: URL? = nil) {
         guard !files.isEmpty else {
             if let cleanupDirectory { try? FileManager.default.removeItem(at: cleanupDirectory) }
             return
         }
         for (index, file) in files.enumerated() {
-            pendingDrops.append((file, index == files.count - 1 ? cleanupDirectory : nil))
+            pendingDrops.append((file, folder, index == files.count - 1 ? cleanupDirectory : nil))
         }
         guard transferTask == nil else { return }
         let serial = device.serial
@@ -325,7 +375,10 @@ final class PhoneSession {
                 let item = self.pendingDrops.removeFirst()
                 let file = item.file
                 let name = file.lastPathComponent, isApp = file.pathExtension.lowercased() == "apk"
-                self.show(Notice(text: isApp ? "Installing \(name)" : "Copying \(name)", isBusy: true))
+                let isPicture = item.folder != Self.downloads
+                self.show(Notice(
+                    text: isApp ? "Installing \(name)" : isPicture ? "Copying the picture" : "Copying \(name)",
+                    isBusy: true))
                 let error = await Task.detached { () -> Error? in
                     defer {
                         if let cleanup = item.cleanup {
@@ -333,8 +386,9 @@ final class PhoneSession {
                         }
                     }
                     do {
+                        if isPicture { _ = try Adb.shell(serial, "mkdir -p \(item.folder)") }
                         try Adb.run(["-s", serial] + (isApp
-                            ? ["install", "-r", file.path] : ["push", file.path, "/sdcard/Download/"]))
+                            ? ["install", "-r", file.path] : ["push", file.path, item.folder + "/"]))
                         return nil
                     } catch { return error }
                 }.value
@@ -344,13 +398,14 @@ final class PhoneSession {
                     self.show(Notice(text: reason))
                     continue
                 }
-                if !isApp { self.send(.scanFile("/sdcard/Download/\(name)")) }
-                self.show(Notice(text: isApp ? "\(name) installed" : "\(name) is in Downloads"))
+                if !isApp { self.send(.scanFile("\(item.folder)/\(name)")) }
+                self.show(Notice(text: isApp ? "\(name) installed"
+                    : isPicture ? "Picture saved in the phone's gallery" : "\(name) is in Downloads"))
             }
         }
     }
 
-    private func show(_ notice: Notice) {
+    func show(_ notice: Notice) {
         noticeID += 1
         let id = noticeID
         self.notice = notice

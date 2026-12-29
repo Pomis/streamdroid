@@ -177,11 +177,48 @@ enum TestDriver {
             let operation = view?.draggingEntered(drag) ?? []
             let done = operation == .copy && view?.performDragOperation(drag) == true
             NSLog("test: drop on %@ accepted %d", view.map { "\(type(of: $0))" } ?? "nothing", done ? 1 : 0)
+        case "picture": // a picture file, onto the Mac's clipboard
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([NSImage(contentsOfFile: String(line.dropFirst(8)))!])
+            NSLog("test: clipboard types %@", NSPasteboard.general.types?.map(\.rawValue).joined(separator: " ") ?? "")
+        case "files": // photos or downloads, in the background
+            if let files = controller.files { files.window?.orderFrontRegardless() } else { controller.showFiles() }
+            controller.files?.show(words.count > 1 && words[1] == "downloads" ? .downloads : .photos)
+        case "files-state":
+            guard let files = controller.files else { return NSLog("test: no files window") }
+            NSLog("test: files %d folders %d with picture %d of %d visible", files.files.count,
+                  files.files.filter(\.isFolder).count,
+                  files.files.filter { files.previews.cachedPicture(of: $0) != nil }.count, files.grid.visibleItems().count)
+        case "files-pick": // item numbers
+            controller.files?.grid.selectionIndexPaths = Set(numbers.map { IndexPath(item: Int($0), section: 0) })
+        case "files-do": // open, save or copy
+            switch words[1] {
+            case "save": controller.files?.saveSelected()
+            case "copy": NSLog("test: copy handled %d", controller.files?.grid.tryToPerform(#selector(FilesView.copy(_:)), with: nil) == true ? 1 : 0)
+            default: controller.files?.openSelected()
+            }
+        case "files-drag": // folder, name parts: what happens after a drop. The drop itself needs a real drag.
+            guard let files = controller.files else { return NSLog("test: no files window") }
+            for file in files.files where words.dropFirst(2).contains(where: { file.name.contains($0) }) {
+                let promise = files.promise(file)
+                let name = files.filePromiseProvider(promise, fileNameForType: file.type.identifier)
+                nonisolated(unsafe) let sent = promise
+                files.operationQueue(for: promise).addOperation {
+                    files.filePromiseProvider(
+                        sent, writePromiseTo: URL(fileURLWithPath: words[1]).appendingPathComponent(name)) {
+                        NSLog("test: %@ as %@ %@", name, file.type.identifier, $0.map { "\($0)" } ?? "ok")
+                    }
+                }
+            }
+        case "notice":
+            NSLog("test: notice [%@] %@", controller.session.notice?.text ?? "none", controller.session.notice?.file?.path ?? "")
+        case "narrow": window.setContentSize(window.contentMinSize)
         case "back": screen.rightMouseDown(with: mouse(.rightMouseDown, .zero))
         case "home": controller.session.home()
         case "shot": controller.session.takeScreenshot()
         case "record": controller.session.toggleRecording()
         case "sound": controller.session.toggleSound()
+        case "record-sound": controller.session.toggleRecordedSound()
         case "rotate": controller.session.send(.rotate)
         case "send": controller.session.receive(files: [URL(fileURLWithPath: words[1])])
         case "close": window.close()
@@ -201,7 +238,8 @@ enum TestDriver {
         let capture = unsafeBitCast(symbol, to: Capture.self)
         for window in NSApp.windows where window.isVisible && window.frame.width > 100 {
             guard let image = capture(.null, 8, UInt32(window.windowNumber), 1)?.takeRetainedValue() else { continue }
-            let name = window.windowController is PhoneWindowController ? "phone" : "list"
+            let name = window.windowController is PhoneWindowController ? "phone"
+                : window.windowController is FilesWindowController ? "files" : "list"
             try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
                 .write(to: URL(fileURLWithPath: "\(folder)/\(name).png"))
         }

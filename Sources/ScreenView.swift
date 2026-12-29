@@ -208,8 +208,10 @@ final class ScreenView: NSView, NSMenuItemValidation {
         let files = Self.files(on: .general)
         if !files.isEmpty {
             session.receive(files: files)
-        } else if let text = NSPasteboard.general.string(forType: .string) {
+        } else if let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
             session.send(.setClipboard(text, paste: true))
+        } else if let picture = Self.picture(on: .general) {
+            session.receive(picture: picture)
         }
     }
 
@@ -220,6 +222,11 @@ final class ScreenView: NSView, NSMenuItemValidation {
     private static func files(on pasteboard: NSPasteboard) -> [URL] {
         pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
             as? [URL] ?? []
+    }
+
+    private static func picture(on pasteboard: NSPasteboard) -> Data? {
+        pasteboard.data(forType: .png) ?? NSImage(pasteboard: pasteboard)?.tiffRepresentation
+            .flatMap(NSBitmapImageRep.init)?.representation(using: .png, properties: [:])
     }
 
     private func highlight(_ on: Bool) {

@@ -12,7 +12,9 @@ trackpad and keyboard. Free, with nothing to install on the phone.
 - Scroll with two fingers and pinch to zoom, as on the phone itself.
 - Type in any language, and copy and paste text both ways.
 - Drop an APK on the window to install it, or any other file to put it in Downloads.
-- Take full-resolution screenshots and record the screen to MP4.
+- Open Files (the folder button) and drag the phone's photos and downloads to the Mac.
+- Paste a picture copied on the Mac. It is saved in the phone's gallery.
+- Take full-resolution screenshots and record the screen to MP4, with sound.
 - Play the phone's sound on the Mac (Android 11 and later).
 - Open several phones at once, over USB or Wi-Fi.
 
@@ -32,9 +34,10 @@ System Settings > Privacy & Security and click Open Anyway.
 
 ## Limits
 
-- Pictures on the Mac clipboard cannot be pasted, only text and files.
-- Files cannot be dragged from the phone to the Mac.
-- Recordings have no sound.
+- A pasted picture goes to the gallery, not straight into a chat.
+- Files are dragged from the Files window, not off the phone's screen.
+- Recordings have sound from Android 11. On Android 11 and 12 the phone is silent
+  meanwhile. Some apps do not let their sound be recorded.
 - A Wi-Fi phone has to be paired once with `adb pair` and `adb connect`.
 
 ## Build
@@ -56,10 +59,30 @@ for Apple Silicon and Intel.
 - `VideoDecoder.swift` decodes in hardware, one frame in and one frame out.
 - `ScreenView.swift` turns Mac input into touches. A two-finger scroll is one
   finger on the glass, so the phone does its own fling.
+- `Recorder.swift` writes the phone's video as it is, with its sound next to it.
+  Both carry times from the phone's own clock, so they stay together.
+- `PhoneFiles.swift` lists photos from Android's own index and downloads from the
+  folder. `FilesWindow.swift` shows them and copies one when it is dropped.
+  For large photos without a gallery preview, the Mac runs `preview.dex` on
+  the phone to get a small JPEG. It requires no installation. The helper exits
+  when the Files window closes.
 - `TypingQueue.swift` pastes text the phone's virtual keyboard cannot type.
 - `TestDriver.swift` (debug builds) plays input through a named pipe.
 
+## Checking performance
+
+With Xcode and ffmpeg installed, run `./scripts/test_performance.sh`. It replays
+1080 × 1920 video at 60 fps, checks the saved tracks and tests both recording
+queue limits. The silent test jumps the timestamps forward by 30 minutes.
+CPU, peak memory and decode times cover the decoder and recorder on the Mac.
+Pass an emulator serial to also check photo previews, for example
+`./scripts/test_performance.sh emulator-5554`.
+
 ## Updating the phone side
+
+After editing `Android/Preview.java`, run `./scripts/build_preview.sh` with
+JDK 17, Android SDK Platform 36 and Build Tools 36.0.0. The regular Mac build
+uses the bundled `Resources/preview.dex` and needs no Android SDK.
 
 `scrcpy-server` comes from https://github.com/Genymobile/scrcpy (Apache 2.0,
 see `Resources/scrcpy-LICENSE.txt`). Its protocol changes between versions.

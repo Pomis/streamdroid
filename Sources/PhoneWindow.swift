@@ -7,11 +7,11 @@ final class PhoneWindows {
     static let shared = PhoneWindows()
     private var controllers: [String: PhoneWindowController] = [:]
 
-    var active: PhoneSession? {
-        (NSApp.keyWindow?.windowController as? PhoneWindowController)?.session
-    }
+    var active: PhoneSession? { activeController?.session }
     var activeController: PhoneWindowController? {
-        NSApp.keyWindow?.windowController as? PhoneWindowController
+        let controller = NSApp.keyWindow?.windowController
+        return controller as? PhoneWindowController
+            ?? (controller as? FilesWindowController).flatMap { controllers[$0.session.device.serial] }
     }
 
     /// `quietly` shows the window without taking the keyboard from another app.
@@ -48,6 +48,7 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private var status: NSView!
     /// Takes a screenshot, or stops the recording while there is one.
     private let capture = NSToolbarItem(itemIdentifier: .init("capture"))
+    private(set) var files: FilesWindowController?
     private var lastSize = CGSize.zero
     /// Where the window was before the phone turned, and where turning put it.
     private var beforeTurn: (size: CGSize, frame: CGRect)?
@@ -122,7 +123,7 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let long = saved > 0 ? saved : visible.height * 0.85
         var scale = long / max(size.width, size.height)
         scale = min(scale, visible.width / size.width, (visible.height - chrome) / size.height)
-        let narrowest: CGFloat = size.width > size.height ? 480 : 290
+        let narrowest: CGFloat = size.width > size.height ? 480 : 330
         scale = max(scale, narrowest / size.width)
         let content = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
 
@@ -157,6 +158,7 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
     func windowDidResignKey(_ notification: Notification) { screen.liftFingers() }
 
     func windowWillClose(_ notification: Notification) {
+        files?.close()
         session.close()
         onClose()
     }
@@ -173,12 +175,24 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
         window?.toolbar?.validateVisibleItems()
     }
 
+    @objc func showFiles() {
+        guard let window else { return }
+        let files = files ?? FilesWindowController(session: session, beside: window)
+        self.files = files
+        files.window?.level = window.level
+        files.showWindow(nil)
+    }
+
     var isOnTop: Bool { window?.level == .floating }
-    func toggleOnTop() { window?.level = isOnTop ? .normal : .floating }
+    func toggleOnTop() {
+        window?.level = isOnTop ? .normal : .floating
+        files?.window?.level = window?.level ?? .normal
+    }
 
     // MARK: Toolbar
 
     private static let phoneKeys = NSToolbarItem.Identifier("keys")
+    private static let browse = NSToolbarItem.Identifier("files")
     private static let more = NSToolbarItem.Identifier("more")
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -186,7 +200,7 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, Self.phoneKeys, capture.itemIdentifier, Self.more]
+        [.flexibleSpace, Self.phoneKeys, capture.itemIdentifier, Self.browse, Self.more]
     }
 
     func toolbar(
@@ -214,6 +228,15 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
             capture.target = self
             capture.action = #selector(captureScreen)
             return capture
+        case Self.browse:
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.image = symbol("folder", "Files")
+            item.label = "Files"
+            item.toolTip = "Photos and downloads, to drag to the Mac"
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(showFiles)
+            return item
         case Self.more:
             let item = NSMenuToolbarItem(itemIdentifier: id)
             item.image = symbol("ellipsis", "More")
@@ -249,6 +272,9 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
         }
         let session = session, serial = session.device.serial
         add(session.isRecording ? "Stop Recording" : "Record Screen", "record.circle") { session.toggleRecording() }
+        if session.device.sharesSound {
+            add("Record Sound Too", "waveform", on: RecordedSound.isOn) { session.toggleRecordedSound() }
+        }
         menu.addItem(.separator())
         add("Play Sound on This Mac", "speaker.wave.2", on: session.hasSound) { session.toggleSound() }
         add("Turn Off Phone's Display", "moon", on: session.isDisplayOff) { session.toggleDisplay() }

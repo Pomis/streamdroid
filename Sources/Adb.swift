@@ -93,6 +93,24 @@ final class AdbSocket: @unchecked Sendable {
         }
     }
 
+    /// A preview helper that stops answering must not tie up the grid.
+    func setReadTimeout(seconds: Int) {
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    func readToEnd(limit: Int) -> Data? {
+        var data = Data(), piece = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            let count = min(piece.count, limit + 1 - data.count)
+            let received = recv(fd, &piece, count, 0)
+            if received < 0 && errno == EINTR { continue }
+            if received == 0 { return data }
+            guard received > 0, data.count + received <= limit else { return nil }
+            data.append(contentsOf: piece[0..<received])
+        }
+    }
+
     func read(_ count: Int) throws -> Data {
         guard count > 0 else { return Data() }
         var data = Data(count: count)

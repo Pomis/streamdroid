@@ -119,6 +119,8 @@ private struct PhoneCommands: Commands {
         CommandMenu("Phone") {
             Button("Screenshot", action: on { $0.takeScreenshot() }).keyboardShortcut("s")
             Button("Start or Stop Recording", action: on { $0.toggleRecording() }).keyboardShortcut("r")
+            Button("Files on Phone") { PhoneWindows.shared.activeController?.showFiles() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
             Divider()
             Button("Back", action: on { $0.back() }).keyboardShortcut("[")
             Button("Home", action: on { $0.home() }).keyboardShortcut("h", modifiers: [.command, .shift])

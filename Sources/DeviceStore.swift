@@ -14,6 +14,11 @@ struct Device: Identifiable, Equatable {
     /// Phones on Wi-Fi are listed by address, or by their mDNS name.
     var isWireless: Bool { serial.contains(":") || serial.contains("._adb") }
 
+    private var version: Int { android.flatMap { Int($0.prefix { $0.isNumber }) } ?? 0 }
+    var sharesSound: Bool { version >= 11 }
+    /// Whether the phone can play its sound and share it at the same time.
+    var playsWhileSharing: Bool { version >= 13 }
+
     var detail: String {
         switch state {
         case .unauthorized: "Allow USB debugging on the phone"
@@ -112,4 +117,11 @@ enum AutoOpen {
         if let index = list.firstIndex(of: serial) { list.remove(at: index) } else { list.append(serial) }
         UserDefaults.standard.set(list, forKey: key)
     }
+}
+
+/// Whether a recording has the phone's sound. On unless switched off.
+enum RecordedSound {
+    private static let key = "recordsSilently"
+    static var isOn: Bool { !UserDefaults.standard.bool(forKey: key) }
+    static func toggle() { UserDefaults.standard.set(isOn, forKey: key) }
 }
