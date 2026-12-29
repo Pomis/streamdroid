@@ -1,0 +1,4 @@
+build/
+StreamDroid.xcodeproj/
+Info.plist
+.DS_Store
