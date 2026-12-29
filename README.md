@@ -102,6 +102,10 @@ CPU, peak memory and decode times cover the decoder and recorder on the Mac.
 Pass an emulator serial to also check reconnects, downloads and media previews, for example
 `./scripts/test_performance.sh emulator-5554`.
 
+For USB input response and drag frame rates, see the
+[physical phone benchmark](Tests/MirrorBenchmark/README.md). It checks
+the actual change in each decoded frame and includes the raw results.
+
 ## Updating the phone side
 
 After editing `Android/Preview.java`, run `./scripts/build_preview.sh` with

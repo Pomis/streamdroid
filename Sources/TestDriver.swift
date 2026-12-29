@@ -115,7 +115,7 @@ enum TestDriver {
                 screen.keyDown(with: event)
                 wait(0.05)
             }
-        case "latency": // x y, from sending a touch to the first changed picture
+        case "latency": // x y, next decode only. For a matched response use scripts/benchmark_mirror.sh.
             let session = controller.session, probe = Probe()
             session.onFrameProbe = { probe.frame() }
             var results: [Double] = []
@@ -130,8 +130,8 @@ enum TestDriver {
                 screen.mouseUp(with: mouse(.leftMouseUp, location(numbers[0], numbers[1] - 0.2)))
             }
             session.onFrameProbe = nil
-            NSLog("test: latency ms %@", results.sorted().map { String(format: "%.0f", $0) }.joined(separator: " "))
-        case "fps": // x y, frames shown during a two-second drag
+            NSLog("test: next decoded frame after mouse-down (ms) %@", results.sorted().map { String(format: "%.0f", $0) }.joined(separator: " "))
+        case "fps": // Decoded frames, including duplicates, during a two-second drag
             let session = controller.session, probe = Probe()
             session.onFrameProbe = { probe.frame() }
             screen.mouseDown(with: mouse(.leftMouseDown, location(0.5, 0.6)))
@@ -141,7 +141,7 @@ enum TestDriver {
             }
             screen.mouseUp(with: mouse(.leftMouseUp, location(0.5, 0.6)))
             session.onFrameProbe = nil
-            NSLog("test: %@", probe.report)
+            NSLog("test: decoded %@", probe.report)
         case "clip-save":
             savedClipboard = (NSPasteboard.general.pasteboardItems ?? []).map { item in
                 let copy = NSPasteboardItem()
