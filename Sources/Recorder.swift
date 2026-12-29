@@ -5,6 +5,12 @@ import os
 /// tap so a late callback cannot reach the next recording or connection.
 final class RecorderTap: Sendable {
     private let current = OSAllocatedUnfairLock(initialState: Recorder?.none)
+    /// Serialize delivery with detaching this tap. No old-panel samples
+    /// can be enqueued after a display handoff has split the recording.
+    func append(_ sample: CMSampleBuffer, isKey: Bool) {
+        current.withLockUnchecked { $0?.append(sample, isKey: isKey) }
+    }
+
     var recorder: Recorder? {
         get { current.withLock { $0 } }
         set { current.withLock { $0 = newValue } }
@@ -84,6 +90,10 @@ final class Recorder: @unchecked Sendable {
         guard output.failure == nil else { return }
         output.failure = reason
         if !stopped { onFailure(self) }
+    }
+
+    func split() {
+        enqueue(bytes: 0) { [self] in finishPart() }
     }
 
     func append(_ sample: CMSampleBuffer, isKey: Bool) {

@@ -15,6 +15,7 @@ final class PhoneSession {
 
     private(set) var device: Device
     private(set) var state: State = .connecting
+    private(set) var displayID = 0
     private(set) var videoSize = CGSize.zero
     private(set) var notice: Notice?
     private var recording: Recorder? {
@@ -26,6 +27,7 @@ final class PhoneSession {
     private(set) var isDisplayOff = false
 
     @ObservationIgnored var onChange: () -> Void = {}
+    @ObservationIgnored var onInputReset: () -> Void = {}
     @ObservationIgnored var onResize: (CGSize) -> Void = { _ in }
     /// Takes clipboard text from the phone only while its window is in use.
     @ObservationIgnored var acceptsClipboard: () -> Bool = { false }
@@ -41,6 +43,7 @@ final class PhoneSession {
     }
     #endif
 
+    @ObservationIgnored private var displays: DisplayObserver?
     @ObservationIgnored private var connection: MirrorConnection?
     @ObservationIgnored private let macSound = SoundSource()
     @ObservationIgnored private let recordedSound = SoundSource()
@@ -61,7 +64,9 @@ final class PhoneSession {
     // MARK: Connection
 
     func connect() {
-        guard connection == nil else { return }
+        guard displays == nil else { return }
+        reconnect?.cancel()
+        reconnect = nil
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -70,14 +75,38 @@ final class PhoneSession {
             }
         }
         set(.connecting)
-        connection = MirrorConnection(serial: device.serial, onFrame: { [weak self, onFrame] image in
+        displays = DisplayObserver(serial: device.serial) { [weak self] id in
+            self?.followDisplay(id)
+        }
+    }
+
+    func followDisplay(_ id: Int) {
+        guard displays != nil, connection == nil || displayID != id else { return }
+        if connection != nil {
+            onInputReset()
+            typing.clear()
+            copyRequested = nil
+            connection?.close()
+            recording?.split()
+            videoSize = .zero
+            isDisplayOff = false
+        }
+        reconnect?.cancel()
+        reconnect = nil
+        displayID = id
+        set(.connecting)
+        connection = MirrorConnection(serial: device.serial, displayID: id, recorder: recording, onFrame: {
+            [weak self, onFrame] image in
             onFrame(image)
             #if DEBUG
             self?.onFrameProbe?()
             #endif
         }, onSize: { [weak self] size in
             guard let self else { return }
+            let changed = self.videoSize != size
             self.videoSize = size
+            // scrcpy rejects touches tagged with the old video dimensions.
+            if changed { self.onInputReset() }
             self.liveSince = self.liveSince ?? .now
             self.onResize(size)
             self.set(.live)
@@ -86,6 +115,10 @@ final class PhoneSession {
     }
 
     func close() {
+        displays?.close()
+        displays = nil
+        onInputReset()
+        videoSize = .zero
         reconnect?.cancel()
         reconnect = nil
         if let wakeObserver {
@@ -128,11 +161,16 @@ final class PhoneSession {
         // A link that worked for a while is worth another try. One that never
         // worked would only fail again.
         let retry = liveSince.map { $0.duration(to: .now) > .seconds(5) } ?? false
-        drop(to: retry ? .connecting : .failed(error.localizedDescription))
-        guard retry else { return }
+        // A disappearing panel may end the stream before the display
+        // notification arrives. Give the observer time to hand it over.
+        guard reconnect == nil else { return }
+        set(.connecting)
         reconnect = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
-            self?.connect()
+            guard let self else { return }
+            self.reconnect = nil
+            self.drop(to: retry ? .connecting : .failed(error.localizedDescription))
+            if retry { self.connect() }
         }
     }
 
@@ -244,10 +282,13 @@ final class PhoneSession {
         guard state == .live, let screenshots = connection?.screenshots else {
             return show(Notice(text: "Wait for the phone to connect."))
         }
+        // Android screencap defaults to the main panel and uses physical
+        // IDs, unlike the logical IDs used by scrcpy.
         let serial = device.serial, url = captureURL("png"), shot = screenshots.snapshot()
+        let useDefaultDisplay = displayID == 0
         captureQueue.async { [weak self] in
             let result = Result {
-                let picture = try shot.capture(serial: serial)
+                let picture = try shot.capture(serial: serial, useDefaultDisplay: useDefaultDisplay)
                 let saved = try StagedFile.save(picture.png, to: url)
                 return (picture, saved)
             }

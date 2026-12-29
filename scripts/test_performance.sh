@@ -27,8 +27,8 @@ done
 if [[ $# -eq 0 ]]; then exit 0; fi
 serial=$1
 [[ $serial =~ ^emulator-[0-9]+$ ]] || exit 1
-cp Resources/{preview.dex,scrcpy-server} "$work/"
-xcrun swiftc -swift-version 6 -O Sources/{PhoneFiles,StagedFile,Adb,AdbSocket,ServerLink,MirrorConnection}.swift \
+cp Resources/{preview.dex,scrcpy-server,displays.dex} "$work/"
+xcrun swiftc -swift-version 6 -O Sources/{PhoneFiles,StagedFile,Adb,AdbSocket,ServerLink,DisplayObserver,MirrorConnection}.swift \
     Sources/{AudioStream,ControlChannel,ControlMessage,DeviceStore,PhoneSession,Recorder,Screenshot,TypingQueue,VideoDecoder}.swift \
     Tests/Previews.swift -o "$work/preview-test"
 ffmpeg -v error -f lavfi -i "testsrc2=size=3840x2160,noise=alls=30:allf=t" -frames:v 1 "$work/big.png"

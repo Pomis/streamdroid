@@ -49,13 +49,12 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
     /// Takes a screenshot, or stops the recording while there is one.
     private let capture = NSToolbarItem(itemIdentifier: .init("capture"))
     private(set) var files: FilesWindowController?
-    private var lastSize = CGSize.zero
-    /// Where the window was before the phone turned, and where turning put it.
-    private var beforeTurn: (size: CGSize, frame: CGRect)?
-    private var afterTurn = CGRect.zero
+    private var frameKey: String?
+    private let defaults: UserDefaults
     private var sizeKey: String { "longSide.\(session.device.serial)" }
 
-    init(device: Device, onClose: @escaping () -> Void) {
+    init(device: Device, defaults: UserDefaults = .standard, onClose: @escaping () -> Void) {
+        self.defaults = defaults
         session = PhoneSession(device: device)
         screen = ScreenView(session: session)
         self.onClose = onClose
@@ -103,8 +102,9 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
         session.onChange = { [weak self] in self?.refresh() }
         session.onResize = { [weak self] in self?.fit($0) }
         session.acceptsClipboard = { [weak self] in self?.window?.isKeyWindow ?? false }
-        fit(CGSize(width: 1080, height: 2340))
-        window.setFrameAutosaveName("phone.\(device.serial)")
+        fit(CGSize(width: 1080, height: 2340), placeholder: true)
+        // Import a pre-foldable window position only as the initial anchor.
+        window.setFrameUsingName("phone.\(device.serial)")
         refresh()
     }
 
@@ -112,38 +112,32 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
 
     // MARK: Size
 
-    /// Gives the window the phone's shape, and turns it when the phone turns.
-    private func fit(_ size: CGSize) {
-        guard let window, size.width > 0, size != lastSize else { return }
-        let previous = (size: lastSize, frame: window.frame)
-        lastSize = size
-        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let chrome = window.frame.height - window.contentLayoutRect.height
-        let saved = UserDefaults.standard.double(forKey: sizeKey)
-        let long = saved > 0 ? saved : visible.height * 0.85
-        var scale = long / max(size.width, size.height)
-        scale = min(scale, visible.width / size.width, (visible.height - chrome) / size.height)
-        let narrowest: CGFloat = size.width > size.height ? 480 : 330
-        scale = max(scale, narrowest / size.width)
-        let content = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-
-        window.contentAspectRatio = size
-        window.contentMinSize = CGSize(width: narrowest, height: narrowest * size.height / size.width)
-        let old = window.frame
-        var frame = window.frameRect(forContentRect: CGRect(origin: .zero, size: content))
-        frame.origin = CGPoint(x: old.midX - frame.width / 2, y: old.maxY - frame.height)
-        if old.width < 50 { // first time: beside the middle, clear of the Dock
-            frame.origin = CGPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
+    private func fit(_ size: CGSize, placeholder: Bool = false) {
+        guard let window, size.width > 0, size.height > 0 else { return }
+        let key = WindowPlacement.key(serial: session.device.serial, displayID: session.displayID, size: size)
+        guard key != frameKey else { return }
+        rememberFrame()
+        frameKey = nil // Ignore delegate callbacks while applying the next shape.
+        let saved = placeholder ? nil : defaults.string(forKey: key).map(NSRectFromString).flatMap {
+            $0.isEmpty || !$0.midX.isFinite || !$0.midY.isFinite ? nil : $0
         }
-        // Turning back returns the window to its place, unless it was moved.
-        if let beforeTurn, beforeTurn.size == size, window.frame == afterTurn { frame = beforeTurn.frame }
-        frame.origin.x = max(visible.minX, min(visible.maxX - frame.width, frame.origin.x))
-        frame.origin.y = max(visible.minY, min(visible.maxY - frame.height, frame.origin.y))
-        window.setFrame(frame, display: true)
-        beforeTurn = previous
-        afterTurn = window.frame
-        window.titleVisibility = frame.width < 400 ? .hidden : .visible
+        let display = saved.flatMap { frame in NSScreen.screens.first { $0.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) } }
+        let visible = (display ?? window.screen ?? NSScreen.main)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let placement = WindowPlacement(size: size, visible: visible, chrome: window.frame.height - window.contentLayoutRect.height,
+                                        previous: window.frame, saved: saved, longSide: defaults.double(forKey: sizeKey))
+        window.contentAspectRatio = size
+        window.contentMinSize = placement.minimum
+        window.setFrame(placement.frame, display: true)
+        window.titleVisibility = window.frame.width < 400 ? .hidden : .visible
+        if !placeholder { frameKey = key }
     }
+
+    private func rememberFrame() {
+        guard let window, let frameKey else { return }
+        defaults.set(NSStringFromRect(window.frame), forKey: frameKey)
+    }
+
+    func windowDidMove(_ notification: Notification) { rememberFrame() }
 
     /// A phone-shaped window has room for the buttons or the name, not both.
     /// Without this the buttons would fold into an overflow menu.
@@ -152,12 +146,14 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
-        UserDefaults.standard.set(Double(max(screen.bounds.width, screen.bounds.height)), forKey: sizeKey)
+        rememberFrame()
+        defaults.set(Double(max(screen.bounds.width, screen.bounds.height)), forKey: sizeKey)
     }
 
     func windowDidResignKey(_ notification: Notification) { screen.liftFingers() }
 
     func windowWillClose(_ notification: Notification) {
+        rememberFrame()
         files?.close()
         session.close()
         onClose()

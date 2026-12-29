@@ -28,9 +28,9 @@ struct Screenshot: Sendable {
         let fromMirror: Bool
     }
 
-    func capture(serial: String, run: ([String]) throws -> Data = Adb.run) throws -> Picture {
+    func capture(serial: String, useDefaultDisplay: Bool = true, run: ([String]) throws -> Data = Adb.run) throws -> Picture {
         // A non-PTY shell keeps Android's stderr separate from binary stdout.
-        if let reply = try? run(["-s", serial, "shell", "-T", "screencap", "-p"]),
+        if useDefaultDisplay, let reply = try? run(["-s", serial, "shell", "-T", "screencap", "-p"]),
            let png = Self.phonePNG(reply) {
             return Picture(png: png, fromMirror: false)
         }

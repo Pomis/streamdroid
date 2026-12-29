@@ -29,6 +29,7 @@ jobs:
         run: xcrun swiftc -swift-version 6 -D DEBUG -typecheck Sources/*.swift
       - run: ./scripts/test_reliability.sh
       - run: ./scripts/test_performance.sh
+      - run: ./scripts/test_foldables.sh
       - run: ./scripts/benchmark_mirror.sh --check
 
   preview:
@@ -44,4 +45,5 @@ jobs:
           java-version: '17'
       - run: "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platforms;android-36' 'build-tools;36.0.0'"
       - run: ./scripts/build_preview.sh --check
+      - run: ./scripts/build_phone_helper.sh DisplayObserver --check
       - run: ./scripts/build_benchmark.sh

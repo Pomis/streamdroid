@@ -11,17 +11,18 @@ final class MirrorConnection {
     private var link: ServerLink?
     private var control: ControlChannel?
 
-    init(serial: String, onFrame: @escaping @Sendable (CVPixelBuffer) -> Void,
+    init(serial: String, displayID: Int, recorder: Recorder?, onFrame: @escaping @Sendable (CVPixelBuffer) -> Void,
          onSize: @escaping @MainActor @Sendable (CGSize) -> Void,
          onClipboard: @escaping @MainActor @Sendable (String) -> Void,
          onEnd: @escaping @MainActor @Sendable (Error) -> Void) {
+        tap.recorder = recorder
         let failed: @MainActor @Sendable (Error) -> Void = { [startup] error in
             if !startup.isCancelled { onEnd(error) }
         }
         Thread { [weak self, startup, tap, screenshots] in
             do {
                 let link = try ServerLink.open(
-                    serial: serial, options: ["audio=false", "video_bit_rate=16000000", "keep_active=true"],
+                    serial: serial, options: ["audio=false", "video_bit_rate=16000000", "keep_active=true", "display_id=\(displayID)"],
                     stream: .video, startup: startup)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !startup.isCancelled else { return link.close() }
@@ -38,7 +39,7 @@ final class MirrorConnection {
                     screenshots.update(image)
                     onFrame(image)
                 }
-                decoder.onSample = { tap.recorder?.append($0, isKey: $1) }
+                decoder.onSample = { tap.append($0, isKey: $1) }
                 decoder.onNeedsKeyframe = { [weak self] in
                     DispatchQueue.main.async { [weak self] in try? self?.send(.resetVideo) }
                 }
@@ -78,8 +79,12 @@ final class MirrorConnection {
     func close() {
         startup.cancel()
         tap.recorder = nil
+        if let link, let control {
+            control.drain { link.close() }
+        } else {
+            link?.close()
+        }
         control = nil
-        link?.close()
         link = nil
     }
 }

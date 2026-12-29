@@ -45,6 +45,14 @@ final class ControlChannel {
         }
     }
 
+    /// Allow final finger-up messages to reach the old panel before
+    /// closing. A stalled writer must not hold the connection indefinitely.
+    func drain(then finish: @escaping @Sendable () -> Void) {
+        guard pendingCount > 0 else { return finish() }
+        queue.async(execute: finish)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { [socket] in socket.close() }
+    }
+
     nonisolated static func readClipboard(from socket: AdbSocket) throws -> String? {
         let type = try socket.read(1)[0]
         let operation = AdbOperation()

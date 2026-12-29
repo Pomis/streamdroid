@@ -13,6 +13,10 @@ enum Screenshots {
         else { fatalError("Missing fallback PNG") }
         precondition(frame.width == 1080 && frame.height == 1920)
 
+        let cover = try shot.capture(serial: "test", useDefaultDisplay: false) { _ in
+            fatalError("Read the default panel while mirroring a different display")
+        }
+        precondition(cover.fromMirror && !cover.png.isEmpty)
         let png = fallback.png
         let warning = Data("Warning: multiple displays\n".utf8)
         for reply in [png, warning + png, png + warning, warning + png + warning] {

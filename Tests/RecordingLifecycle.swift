@@ -15,13 +15,19 @@ enum RecordingLifecycle {
         one.recorder = first
         two.recorder = second
         try await append(portrait, to: [one, two])
-        try await append(landscape, to: [one])
+        // A new display can have the same size but a different video clock.
+        one.recorder = nil
+        first.split()
+        let replacement = RecorderTap()
+        replacement.recorder = first
+        try await append(portrait, to: [one, replacement])
+        try await append(landscape, to: [replacement])
 
         // One phone disconnects just before Quit. Its window is already gone
         // when the second recorder stops. Hold its completion until registered.
         let release = DispatchSemaphore(value: 0)
         let results = OSAllocatedUnfairLock(initialState: [Recorder.Output]())
-        one.recorder = nil
+        replacement.recorder = nil
         first.stop { output in
             precondition(release.wait(timeout: .now() + 5) == .success)
             results.withLock { $0.append(output) }
@@ -37,8 +43,8 @@ enum RecordingLifecycle {
         let outputs = results.withLock { $0 }
         precondition(!Recorder.isSaving && one.recorder == nil && two.recorder == nil)
         precondition(outputs.allSatisfy { $0.failure == nil })
-        precondition(outputs.map { $0.files.count }.sorted() == [1, 2])
-        precondition(Set(outputs.flatMap(\.files)).count == 3)
+        precondition(outputs.map { $0.files.count }.sorted() == [1, 3])
+        precondition(Set(outputs.flatMap(\.files)).count == 4)
         for output in outputs {
             for (index, url) in output.files.enumerated() {
                 let asset = AVURLAsset(url: url)
@@ -46,12 +52,12 @@ enum RecordingLifecycle {
                 let size = try await video.load(.naturalSize)
                 let audio = try await asset.loadTracks(withMediaType: .audio)
                 let duration = try await asset.load(.duration).seconds
-                precondition(size.width == (index == 0 ? 1080 : 1920))
+                precondition(size.width == (index < 2 ? 1080 : 1920))
                 precondition(audio.count == (output.files.count == 1 ? 1 : 0))
                 precondition(abs(duration - 1) < 0.15)
             }
         }
-        print("Quit with pending saves, simultaneous captures, audio isolation and rotation passed")
+        print("Quit with pending saves, simultaneous captures, audio isolation, panel switch and rotation passed")
     }
 
     private static func append(_ url: URL, to taps: [RecorderTap]) async throws {
@@ -66,7 +72,7 @@ enum RecordingLifecycle {
         while let sample = output.copyNextSampleBuffer() {
             guard sample.dataBuffer != nil else { continue } // skip timing markers
             for tap in taps {
-                tap.recorder?.append(sample, isKey: frame == 0)
+                tap.append(sample, isKey: frame == 0)
                 tap.recorder?.append(sound: sound, pts: Int64(frame) * 1_000_000 / 60)
             }
             frame += 1

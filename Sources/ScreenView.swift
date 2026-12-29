@@ -9,6 +9,7 @@ final class ScreenView: NSView, NSMenuItemValidation {
 
     /// Where each virtual finger is, in video pixels.
     private var fingers: [Finger: CGPoint] = [:]
+    var activeTouchCount: Int { fingers.count }
     private var pinchRadius: CGFloat = 0
     private var pinchCentre = CGPoint.zero
     private var optionPinch = false
@@ -23,6 +24,8 @@ final class ScreenView: NSView, NSMenuItemValidation {
         registerForDraggedTypes([.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map {
             NSPasteboard.PasteboardType($0)
         })
+
+        session.onInputReset = { [weak self] in self?.liftFingers() }
 
         // Keep rendering on the reader thread. Serialize access even if a
         // reconnect overlaps the final callback of the previous decoder.
@@ -81,14 +84,18 @@ final class ScreenView: NSView, NSMenuItemValidation {
     }
 
     private func touch(_ action: TouchAction, _ finger: Finger, _ point: CGPoint) {
-        guard size.width > 0 else { return }
+        guard size.width > 0, session.state == .live else { return }
         let point = clamp(point)
         fingers[finger] = action == .up ? nil : point
         session.send(.touch(action, finger: finger, at: point, in: size))
     }
 
     func liftFingers() {
-        for (finger, point) in fingers { touch(.up, finger, point) }
+        for finger in [Finger.second, .first] {
+            if let point = fingers[finger] { touch(.up, finger, point) }
+        }
+        fingers.removeAll()
+        pinchRadius = 0
         optionPinch = false
     }
 
@@ -113,7 +120,7 @@ final class ScreenView: NSView, NSMenuItemValidation {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard fingers[.first] != nil else { return }
+        guard fingers[.first] != nil, pinchRadius == 0 else { return }
         if optionPinch { touch(.up, .second, mirrored(pixel(event))) }
         touch(.up, .first, pixel(event))
         optionPinch = false
@@ -137,7 +144,8 @@ final class ScreenView: NSView, NSMenuItemValidation {
         if event.phase.contains(.ended) || event.phase.contains(.cancelled) { return liftFingers() }
         guard event.phase.contains(.began) || event.phase.contains(.changed),
               event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 else { return }
-        if fingers[.first] == nil {
+        if event.phase.contains(.began) {
+            liftFingers()
             // Away from the edges, where the phone has its own gestures.
             touch(.down, .first, clamp(pixel(event), inset: size.width * 0.07))
         }
