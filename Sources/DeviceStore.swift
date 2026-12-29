@@ -45,19 +45,33 @@ final class DeviceStore {
         started = true
         Thread { [weak self] in
             while true {
+                let socket: AdbSocket
                 do {
-                    let socket = try AdbSocket()
-                    try socket.request("host:track-devices-l")
+                    socket = try AdbSocket()
+                } catch {
+                    // Only try to start adb if we could not connect at all.
+                    // A tracking error must not restart a shared server.
+                    let problem: String?
+                    do { try Adb.run(["start-server"]); problem = nil } catch { problem = error.localizedDescription }
+                    DispatchQueue.main.async { [weak self] in self?.problem = problem }
+                    Thread.sleep(forTimeInterval: problem == nil ? 1 : 3)
+                    continue
+                }
+                do {
+                    let startup = AdbOperation()
+                    try socket.request("host:track-devices-l", operation: startup)
+                    var first: AdbOperation? = startup
                     while true {
-                        let list = try socket.readBlock()
-                        DispatchQueue.main.async { self?.update(list) }
+                        let list = try socket.readBlock(operation: first)
+                        first = nil
+                        DispatchQueue.main.async { [weak self] in self?.update(list) }
                     }
                 } catch {
-                    // Never restarts a running server: other tools share it.
-                    var problem: String?
-                    do { try Adb.run(["start-server"]) } catch { problem = error.localizedDescription }
-                    DispatchQueue.main.async { self?.problem = problem }
-                    Thread.sleep(forTimeInterval: problem == nil ? 1 : 3)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.update("")
+                        self?.problem = error.localizedDescription
+                    }
+                    Thread.sleep(forTimeInterval: 1)
                 }
             }
         }.start()
@@ -66,9 +80,10 @@ final class DeviceStore {
     private func update(_ list: String) {
         problem = nil
         let old = Dictionary(uniqueKeysWithValues: devices.map { ($0.serial, $0) })
+        var seen = Set<String>()
         devices = list.split(separator: "\n").compactMap { line in
             let fields = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-            guard fields.count >= 2 else { return nil }
+            guard fields.count >= 2, seen.insert(fields[0]).inserted else { return nil }
             let model = fields.first { $0.hasPrefix("model:") }?.dropFirst(6)
                 .replacingOccurrences(of: "_", with: " ")
             let state: Device.State = switch fields[1] {
@@ -94,7 +109,7 @@ final class DeviceStore {
             guard let text = try? Adb.shell(serial, command) else { return }
             let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, lines.count >= 3,
                       let index = self.devices.firstIndex(where: { $0.serial == serial }) else { return }
                 self.devices[index].android = lines[0]

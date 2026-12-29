@@ -22,7 +22,10 @@ enum ControlMessage {
     case resetVideo
     case scanFile(String)
 
-    var data: Data {
+    // scrcpy 5.2 includes the type and length fields in its 256 KiB limit.
+    static let maxSize = 1 << 18
+
+    func encode() throws -> Data {
         var out = Data()
         switch self {
         case let .key(action, code, repeats, meta):
@@ -30,7 +33,7 @@ enum ControlMessage {
             out.put(code); out.put(repeats); out.put(meta)
         case let .text(text):
             out.append(1)
-            out.put(string: text)
+            try out.put(string: text)
         case let .touch(action, finger, point, size):
             out.append(contentsOf: [2, action.rawValue])
             out.put(finger.rawValue)
@@ -54,7 +57,7 @@ enum ControlMessage {
             out.append(9)
             out.put(Int64(0))
             out.append(paste ? 1 : 0)
-            out.put(string: text)
+            try out.put(string: text)
         case let .displayPower(on):
             out.append(contentsOf: [10, on ? 1 : 0])
         case .rotate:
@@ -63,7 +66,7 @@ enum ControlMessage {
             out.append(17)
         case let .scanFile(path):
             out.append(22)
-            out.put(string: path)
+            try out.put(string: path)
         }
         return out
     }
@@ -74,7 +77,10 @@ private extension Data {
         Swift.withUnsafeBytes(of: value.bigEndian) { append(contentsOf: $0) }
     }
 
-    mutating func put(string: String) {
+    mutating func put(string: String) throws {
+        guard string.utf8.count <= ControlMessage.maxSize - count - 4 else {
+            throw AdbError(message: "The text is too long to send to the phone in one message.")
+        }
         let bytes = Data(string.utf8)
         put(UInt32(bytes.count))
         append(bytes)

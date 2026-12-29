@@ -1,8 +1,29 @@
 import AVFoundation
+import os
+
+/// Routes one reader to the current recording. Retiring a reader clears its
+/// tap so a late callback cannot reach the next recording or connection.
+final class RecorderTap: Sendable {
+    private let current = OSAllocatedUnfairLock(initialState: Recorder?.none)
+    var recorder: Recorder? {
+        get { current.withLock { $0 } }
+        set { current.withLock { $0 = newValue } }
+    }
+}
 
 /// Writes the phone's own video stream to an MP4, with no second encode, and
 /// its sound next to it. Both carry times from the same clock on the phone.
 final class Recorder: @unchecked Sendable {
+    // Saving outlives the phone window. Quitting must also wait for recordings
+    // that were stopped by hand or by unplugging a phone just before Quit.
+    private static let saves = DispatchGroup()
+
+    static var isSaving: Bool { saves.wait(timeout: .now()) == .timedOut }
+
+    static func whenSaved(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        saves.notify(queue: .main) { MainActor.assumeIsolated { completion() } }
+    }
+
     enum Failure: Error { case tooSlow, cannotSave }
     struct Output {
         var files: [URL] = []
@@ -18,7 +39,7 @@ final class Recorder: @unchecked Sendable {
     private let requestFrame: @Sendable (Recorder) -> Void
     private let queue = DispatchQueue(label: "streamdroid.recorder")
     private let base: URL
-    private let hasSound: Bool
+    let hasSound: Bool
     private var part: Part?
     private var count = 0
     /// Written only when the next frame shows how long this one lasted.
@@ -36,7 +57,7 @@ final class Recorder: @unchecked Sendable {
     }
 
     // Bound both the payload and the number of closures holding small packets.
-    private func enqueue(bytes: Int, _ work: @escaping () -> Void) {
+    private func enqueue(bytes: Int, _ work: @escaping @Sendable () -> Void) {
         lock.lock()
         defer { lock.unlock() }
         guard accepting else { return }
@@ -66,6 +87,9 @@ final class Recorder: @unchecked Sendable {
     }
 
     func append(_ sample: CMSampleBuffer, isKey: Bool) {
+        // The decoder finishes the compressed sample and all its attachments
+        // before delivery. Only read it here and retime a copy on the queue.
+        nonisolated(unsafe) let sample = sample
         enqueue(bytes: sample.totalSampleSize) { [self] in
             guard let format = sample.formatDescription else { return }
             // One MP4 track has one picture size, so a turned phone starts a new file.
@@ -93,11 +117,11 @@ final class Recorder: @unchecked Sendable {
         }
     }
 
-    func stop(_ completion: @escaping (Output) -> Void) {
+    func stop(_ completion: @escaping @Sendable (Output) -> Void) {
         lock.lock()
         accepting = false
         lock.unlock()
-        queue.async { [self] in
+        queue.async(group: Self.saves) { [self] in
             stopped = true
             finishPart()
             completion(output)
@@ -106,7 +130,7 @@ final class Recorder: @unchecked Sendable {
 
     private func start(_ format: CMFormatDescription, at time: CMTime) {
         count += 1
-        let url = count == 1 ? base : base.deletingPathExtension()
+        let url = count == 1 ? base : (output.files.first ?? base).deletingPathExtension()
             .appendingPathExtension("part \(count).mp4")
         part = Part(url: url, format: format, start: time, hasSound: hasSound)
         if part == nil { fail(.cannotSave) }
@@ -121,8 +145,8 @@ final class Recorder: @unchecked Sendable {
         }
         held = nil
         self.part = nil
-        if part.finish() {
-            output.files.append(part.url)
+        if part.finish(), let saved = try? part.file.publish() {
+            output.files.append(saved)
             if let failure = part.failure { fail(failure) }
         } else {
             fail(.cannotSave)
@@ -169,7 +193,7 @@ private final class Part {
     }
 
     private(set) var failure: Recorder.Failure?
-    var url: URL { writer.outputURL }
+    let file: StagedFile
     // A completely still phone can leave the writer waiting for video.
     // Ask for one picture only when audio actually starts to back up.
     private var requestedFrame = false
@@ -200,7 +224,9 @@ private final class Part {
     private var soundLength = 0
 
     init?(url: URL, format: CMFormatDescription, start: CMTime, hasSound: Bool) {
-        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return nil }
+        guard let file = try? StagedFile(for: url),
+              let writer = try? AVAssetWriter(outputURL: file.url, fileType: .mp4) else { return nil }
+        self.file = file
         self.writer = writer
         self.format = format
         self.start = start

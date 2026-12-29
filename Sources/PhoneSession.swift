@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
 import Observation
-import UniformTypeIdentifiers
+import os
 
 /// One mirrored phone: the live link and everything the window can ask of it.
 @MainActor @Observable
@@ -17,7 +17,11 @@ final class PhoneSession {
     private(set) var state: State = .connecting
     private(set) var videoSize = CGSize.zero
     private(set) var notice: Notice?
-    private(set) var isRecording = false
+    private var recording: Recorder? {
+        didSet { connection?.tap.recorder = recording }
+    }
+    var isRecording: Bool { recording != nil }
+    var recordsSound: Bool { recording?.hasSound ?? (RecordedSound.isOn && device.sharesSound) }
     private(set) var hasSound = false
     private(set) var isDisplayOff = false
 
@@ -30,16 +34,19 @@ final class PhoneSession {
 
     #if DEBUG
     /// Tells the test driver that a decoded frame arrived.
-    @ObservationIgnored nonisolated(unsafe) var onFrameProbe: (() -> Void)?
+    private nonisolated let probe = OSAllocatedUnfairLock(initialState: (@Sendable () -> Void)?.none)
+    nonisolated var onFrameProbe: (@Sendable () -> Void)? {
+        get { probe.withLock { $0 } }
+        set { probe.withLock { $0 = newValue } }
+    }
     #endif
 
-    @ObservationIgnored private var link: ServerLink?
+    @ObservationIgnored private var connection: MirrorConnection?
     @ObservationIgnored private let macSound = SoundSource()
     @ObservationIgnored private let recordedSound = SoundSource()
-    @ObservationIgnored private let tap = RecorderTap()
-    @ObservationIgnored private let controlQueue = DispatchQueue(label: "streamdroid.control")
-    @ObservationIgnored private var run = 0
-    @ObservationIgnored private var liveSince: Date?
+    @ObservationIgnored private let captureQueue = DispatchQueue(label: "streamdroid.screenshots", qos: .userInitiated)
+    @ObservationIgnored private var reconnect: Task<Void, Never>?
+    @ObservationIgnored private var liveSince: ContinuousClock.Instant?
     @ObservationIgnored private var noticeID = 0
     @ObservationIgnored private var copyRequested: Date?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
@@ -54,7 +61,7 @@ final class PhoneSession {
     // MARK: Connection
 
     func connect() {
-        run += 1
+        guard connection == nil else { return }
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -62,62 +69,39 @@ final class PhoneSession {
                 MainActor.assumeIsolated { self?.send(.resetVideo) }
             }
         }
-        let run = run, serial = device.serial, onFrame = onFrame, tap = tap
         set(.connecting)
-        Thread { [weak self] in
-            do {
-                let link = try ServerLink.open(
-                    serial: serial,
-                    options: ["audio=false", "video_bit_rate=16000000", "keep_active=true"], sockets: 2)
-                DispatchQueue.main.async {
-                    guard let self, self.run == run else { return link.close() }
-                    self.link = link
-                }
-                let video = link.sockets[0], control = link.sockets[1]
-                Thread { [weak self] in Self.readMessages(control) { self?.receive($0) } }.start()
-
-                _ = try video.read(4) // codec, always the H.264 we asked for
-                let decoder = VideoDecoder()
-                decoder.onFrame = onFrame
-                decoder.onNeedsKeyframe = { [weak self] in
-                    DispatchQueue.main.async { self?.send(.resetVideo) }
-                }
-                #if DEBUG
-                decoder.onFrame = { onFrame($0); self?.onFrameProbe?() }
-                #endif
-                decoder.onSample = { tap.recorder?.append($0, isKey: $1) }
-                while true {
-                    switch try StreamPacket.read(from: video) {
-                    case let .size(width, height):
-                        DispatchQueue.main.async {
-                            guard let self, self.run == run else { return }
-                            self.videoSize = CGSize(width: width, height: height)
-                            self.liveSince = self.liveSince ?? Date()
-                            self.onResize(self.videoSize)
-                            self.set(.live)
-                        }
-                    case let .config(data): decoder.configure(data)
-                    case let .media(data, pts, isKey): decoder.decode(data, pts: pts, isKey: isKey)
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async { self?.ended(run, error) }
-            }
-        }.start()
+        connection = MirrorConnection(serial: device.serial, onFrame: { [weak self, onFrame] image in
+            onFrame(image)
+            #if DEBUG
+            self?.onFrameProbe?()
+            #endif
+        }, onSize: { [weak self] size in
+            guard let self else { return }
+            self.videoSize = size
+            self.liveSince = self.liveSince ?? .now
+            self.onResize(size)
+            self.set(.live)
+        }, onClipboard: { [weak self] in self?.receive($0) },
+           onEnd: { [weak self] in self?.ended($0) })
     }
 
     func close() {
-        run += 1
+        reconnect?.cancel()
+        reconnect = nil
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
+        copyRequested = nil
         typing.clear()
+        hasSound = false
         stopRecording()
         macSound.stop()
         recordedSound.stop()
-        link?.close()
-        link = nil
+        connection?.close()
+        connection = nil
+        liveSince = nil
+        isDisplayOff = false
     }
 
     func deviceChanged(_ device: Device?) {
@@ -137,23 +121,18 @@ final class PhoneSession {
 
     private func drop(to state: State) {
         close()
-        hasSound = false
-        isDisplayOff = false
-        liveSince = nil
         set(state)
     }
 
-    private func ended(_ run: Int, _ error: Error) {
-        guard self.run == run else { return }
+    private func ended(_ error: Error) {
         // A link that worked for a while is worth another try. One that never
         // worked would only fail again.
-        let retry = liveSince.map { Date().timeIntervalSince($0) > 5 } ?? false
+        let retry = liveSince.map { $0.duration(to: .now) > .seconds(5) } ?? false
         drop(to: retry ? .connecting : .failed(error.localizedDescription))
         guard retry else { return }
-        let dropped = self.run
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
-            guard let self, self.run == dropped, self.state == .connecting else { return }
-            self.connect()
+        reconnect = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+            self?.connect()
         }
     }
 
@@ -165,8 +144,9 @@ final class PhoneSession {
     // MARK: Control
 
     func send(_ message: ControlMessage) {
-        guard state == .live, let socket = link?.sockets[1] else { return }
-        controlQueue.async { try? socket.write(message.data) }
+        guard state == .live else { return }
+        do { try connection?.send(message) }
+        catch { show(Notice(text: error.localizedDescription)) }
     }
 
     func press(_ code: Int32, meta: Int32 = 0) {
@@ -184,18 +164,6 @@ final class PhoneSession {
         isDisplayOff.toggle()
         send(.displayPower(!isDisplayOff))
         onChange()
-    }
-
-    private nonisolated static func readMessages(
-        _ socket: AdbSocket, _ receive: @escaping @MainActor (String) -> Void
-    ) {
-        while let type = try? socket.read(1).first {
-            guard let head = try? socket.read(type == 1 ? 8 : 4) else { return }
-            guard type == 0 else { continue }
-            let length = head.reduce(0) { $0 << 8 | Int($1) }
-            guard let data = try? socket.read(length) else { return }
-            DispatchQueue.main.async { receive(String(decoding: data, as: UTF8.self)) }
-        }
     }
 
     /// Copy or cut on the phone. The text comes back a moment later, and by
@@ -216,30 +184,28 @@ final class PhoneSession {
     // MARK: Sound
 
     func toggleSound() {
+        guard state == .live, device.sharesSound else { return }
         hasSound.toggle()
         updateSound()
         onChange()
     }
 
     func toggleRecordedSound() {
+        guard !isRecording, device.sharesSound else { return }
         RecordedSound.toggle()
-        updateSound()
     }
-
-    private var recordsSound: Bool { RecordedSound.isOn && device.sharesSound }
 
     /// Starts and stops the sound to match what is wanted now. The Mac plays
     /// what the phone would play, at the phone's volume. A recording gets its
     /// own copy at full volume, or shares the Mac's before Android 13.
     private func updateSound() {
-        let tap = tap, serial = device.serial, both = device.playsWhileSharing
-        let record: @Sendable (Data, Int64) -> Void = { tap.recorder?.append(sound: $0, pts: $1) }
-        let nowhere: @Sendable (Data, Int64) -> Void = { _, _ in }
-        let recording = isRecording && recordsSound && (both || !hasSound)
-        if !recording { recordedSound.stop() }
+        let serial = device.serial, both = device.playsWhileSharing
+        let recorder = recordsSound ? recording : nil
+        let shared = hasSound && !both
+        if shared || recorder == nil { recordedSound.stop() }
         if hasSound {
             macSound.start(serial: serial, plays: true, phoneKeepsPlaying: false,
-                           onSound: both ? nowhere : record) { [weak self] error in
+                           recorder: shared ? recorder : nil) { [weak self] error in
                 guard let self else { return }
                 self.hasSound = false
                 if let error { self.show(Notice(text: error.localizedDescription)) }
@@ -249,8 +215,8 @@ final class PhoneSession {
         } else {
             macSound.stop()
         }
-        if recording {
-            recordedSound.start(serial: serial, plays: false, phoneKeepsPlaying: both, onSound: record) {
+        if let recorder, !shared {
+            recordedSound.start(serial: serial, plays: false, phoneKeepsPlaying: both, recorder: recorder) {
                 [weak self] _ in
                 self?.show(Notice(text: "The phone stopped sharing its sound. The recording goes on without it."))
             }
@@ -274,24 +240,25 @@ final class PhoneSession {
         return folder.appendingPathComponent("\(name) \(Self.timestamp()).\(type)")
     }
 
-    /// Full resolution and lossless, straight from the phone, not a video frame.
     func takeScreenshot() {
-        let serial = device.serial, url = captureURL("png")
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { () -> Data in
-                let data = try Adb.run(["-s", serial, "exec-out", "screencap", "-p"])
-                guard data.starts(with: [0x89, 0x50, 0x4e, 0x47]) else {
-                    throw AdbError(message: "The phone did not return a picture.")
-                }
-                try data.write(to: url)
-                return data
+        guard state == .live, let screenshots = connection?.screenshots else {
+            return show(Notice(text: "Wait for the phone to connect."))
+        }
+        let serial = device.serial, url = captureURL("png"), shot = screenshots.snapshot()
+        captureQueue.async { [weak self] in
+            let result = Result {
+                let picture = try shot.capture(serial: serial)
+                let saved = try StagedFile.save(picture.png, to: url)
+                return (picture, saved)
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 switch result {
-                case let .success(data):
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setData(data, forType: .png)
-                    self?.show(Notice(text: "Screenshot copied and saved", file: url))
+                case let .success((picture, saved)):
+                    let clipboard = NSPasteboard.general
+                    clipboard.clearContents()
+                    let copied = clipboard.setData(picture.png, forType: .png)
+                    let source = picture.fromMirror ? "Mirrored frame" : "Screenshot"
+                    self?.show(Notice(text: source + (copied ? " copied and saved" : " saved"), file: saved))
                 case let .failure(error): self?.show(Notice(text: error.localizedDescription))
                 }
             }
@@ -301,18 +268,17 @@ final class PhoneSession {
     func toggleRecording() {
         if isRecording { return stopRecording() }
         guard state == .live else { return }
-        tap.recorder = Recorder(base: captureURL("mp4"), hasSound: recordsSound, onFailure: { [weak self] recorder in
-            DispatchQueue.main.async {
-                guard let self, self.tap.recorder === recorder else { return }
+        recording = Recorder(base: captureURL("mp4"), hasSound: recordsSound, onFailure: { [weak self] recorder in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.recording === recorder else { return }
                 self.stopRecording()
             }
         }, requestFrame: { [weak self] recorder in
-            DispatchQueue.main.async {
-                guard let self, self.tap.recorder === recorder else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.recording === recorder else { return }
                 self.send(.resetVideo)
             }
         })
-        isRecording = true
         updateSound()
         // A recording has to begin on a full frame, so ask for a new one.
         send(.resetVideo)
@@ -320,13 +286,12 @@ final class PhoneSession {
     }
 
     private func stopRecording() {
-        guard let recorder = tap.recorder else { return }
-        tap.recorder = nil
-        isRecording = false
+        guard let recorder = recording else { return }
+        recording = nil
         updateSound()
         onChange()
         recorder.stop { [weak self] output in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 let file = output.files.first
                 let message: String
                 switch output.failure {
@@ -387,7 +352,7 @@ final class PhoneSession {
                     }
                     do {
                         if isPicture { _ = try Adb.shell(serial, "mkdir -p \(item.folder)") }
-                        try Adb.run(["-s", serial] + (isApp
+                        try Adb.transfer(["-s", serial] + (isApp
                             ? ["install", "-r", file.path] : ["push", file.path, item.folder + "/"]))
                         return nil
                     } catch { return error }
@@ -414,15 +379,5 @@ final class PhoneSession {
             guard let self, self.noticeID == id else { return }
             self.notice = nil
         }
-    }
-}
-
-/// Hands compressed frames from the reader thread to the current recording.
-final class RecorderTap: @unchecked Sendable {
-    private let lock = NSLock()
-    private var current: Recorder?
-    var recorder: Recorder? {
-        get { lock.lock(); defer { lock.unlock() }; return current }
-        set { lock.lock(); current = newValue; lock.unlock() }
     }
 }

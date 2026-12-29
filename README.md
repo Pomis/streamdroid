@@ -1,7 +1,13 @@
 # StreamDroid
 
-Shows an Android phone in a native Mac window and lets you use it with the mouse,
-trackpad and keyboard. Free, with nothing to install on the phone.
+StreamDroid is a free, native Mac wrapper for [Android Debug Bridge (ADB)](https://developer.android.com/tools/adb)
+and [scrcpy](https://github.com/Genymobile/scrcpy). Mirror and control your
+Android phone with your Mac’s mouse, trackpad and keyboard.
+
+ADB connects your Mac to the phone. StreamDroid runs the bundled scrcpy server
+on Android to stream video and audio and handle input. StreamDroid provides the
+Mac client, including the menu bar, trackpad gestures, file browser and recording
+controls. You need `adb` on your Mac. The scrcpy desktop app is optional.
 
 [Download for Mac](https://pomisoft.dev/streamdroid)
 
@@ -14,9 +20,17 @@ trackpad and keyboard. Free, with nothing to install on the phone.
 - Drop an APK on the window to install it, or any other file to put it in Downloads.
 - Open Files (the folder button) and drag the phone's photos and downloads to the Mac.
 - Paste a picture copied on the Mac. It is saved in the phone's gallery.
-- Take full-resolution screenshots and record the screen to MP4, with sound.
+- Press ⌘S to copy and save a full-resolution screenshot. If the phone can’t
+  provide one, StreamDroid saves the mirrored frame instead.
+- Press ⌘R to start or stop recording. Choose **Record Sound Too** before you
+  start. That choice stays with the recording even if another phone changes it.
 - Play the phone's sound on the Mac (Android 11 and later).
 - Open several phones at once, over USB or Wi-Fi.
+
+Screenshots and MP4s go to `~/Pictures/StreamDroid`. Turning the phone starts a
+new MP4 part when the picture size changes. Quitting waits for all parts to
+finish saving. Captures and **Save to Downloads** add a number if the name is
+already taken. A drag to an occupied destination fails without replacing it.
 
 ## Install
 
@@ -47,13 +61,16 @@ brew install xcodegen
 ./scripts/build.sh
 ```
 
-This needs Xcode. It writes `build/StreamDroid.app` and `build/StreamDroid.zip`,
+This needs Xcode with Swift 6. It writes `build/StreamDroid.app` and `build/StreamDroid.zip`,
 for Apple Silicon and Intel.
 
 ## How it works
 
-- `Adb.swift` talks to the running adb server directly. It never restarts the
-  server, because other tools share it.
+- `AdbSocket.swift` talks to the running adb server directly. `Adb.swift` runs
+  individual commands with time limits. Neither stops the shared adb daemon.
+- `MirrorConnection.swift` owns the video and control channels for one connection.
+  Startup has a 12-second deadline through the first decoded frame. A live
+  phone can stay still indefinitely.
 - `ServerLink.swift` copies `Resources/scrcpy-server` to the phone and runs it.
   The phone sends H.264 video and takes touches back over adb sockets.
 - `VideoDecoder.swift` decodes in hardware, one frame in and one frame out.
@@ -61,31 +78,40 @@ for Apple Silicon and Intel.
   finger on the glass, so the phone does its own fling.
 - `Recorder.swift` writes the phone's video as it is, with its sound next to it.
   Both carry times from the phone's own clock, so they stay together.
+- `StagedFile.swift` keeps incomplete files private and moves them into place
+  with an exclusive rename on the destination volume.
 - `PhoneFiles.swift` lists photos from Android's own index and downloads from the
   folder. `FilesWindow.swift` shows them and copies one when it is dropped.
-  For large photos without a gallery preview, the Mac runs `preview.dex` on
-  the phone to get a small JPEG. It requires no installation. The helper exits
-  when the Files window closes.
+  When a preview is missing, `preview.dex` can shrink a photo or extract
+  a video frame on the phone and send a small JPEG to the Mac. The helper
+  requires no installation and exits when the Files window closes.
 - `TypingQueue.swift` pastes text the phone's virtual keyboard cannot type.
 - `TestDriver.swift` (debug builds) plays input through a named pipe.
 
-## Checking performance
+## Tests
+
+Run `./scripts/test_reliability.sh` for concurrent saves, failed pulls,
+subprocess and socket timeouts, protocol framing and keyboard input. It uses
+temporary files and local sockets. No phone or adb installation is needed.
 
 With Xcode and ffmpeg installed, run `./scripts/test_performance.sh`. It replays
 1080 × 1920 video at 60 fps, checks the saved tracks and tests both recording
-queue limits. The silent test jumps the timestamps forward by 30 minutes.
+queue limits. It also checks rotation, quitting during two simultaneous saves,
+and screenshot fallback. The silent test jumps the timestamps forward by 30 minutes.
 CPU, peak memory and decode times cover the decoder and recorder on the Mac.
-Pass an emulator serial to also check photo previews, for example
+Pass an emulator serial to also check reconnects, downloads and media previews, for example
 `./scripts/test_performance.sh emulator-5554`.
 
 ## Updating the phone side
 
 After editing `Android/Preview.java`, run `./scripts/build_preview.sh` with
 JDK 17, Android SDK Platform 36 and Build Tools 36.0.0. The regular Mac build
-uses the bundled `Resources/preview.dex` and needs no Android SDK.
+uses the bundled `Resources/preview.dex` and needs no Android SDK. Pass
+`--check` to rebuild and compare the helper without overwriting it.
 
 `scrcpy-server` comes from https://github.com/Genymobile/scrcpy (Apache 2.0,
 see `Resources/scrcpy-LICENSE.txt`). Its protocol changes between versions.
-Replace the file, change `ServerLink.version`, and compare
+Replace the file, change `ServerLink.version`, update `scripts/scrcpy-server.sha256`
+after checking the new release, and compare
 `ControlMessageReader.java` and `Streamer.java` with `ControlMessage.swift` and
 `StreamPacket`.

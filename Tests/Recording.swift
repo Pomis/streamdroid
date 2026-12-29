@@ -6,7 +6,13 @@ import os
 struct RecordingTest {
     static func main() async throws {
         let args = CommandLine.arguments
-        let asset = AVURLAsset(url: URL(fileURLWithPath: args[1]))
+        let input = URL(fileURLWithPath: args[1])
+        if args[3] == "lifecycle" {
+            try await RecordingLifecycle.check(portrait: input, landscape: URL(fileURLWithPath: args[4]),
+                                               destination: URL(fileURLWithPath: args[2]))
+            return
+        }
+        let asset = AVURLAsset(url: input)
         let track = try await asset.loadTracks(withMediaType: .video).first!
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
@@ -46,8 +52,9 @@ struct RecordingTest {
         let recorder = Recorder(base: url, hasSound: audio, onFailure: { _ in interrupted.signal() },
                                 requestFrame: { _ in refresh.withLock { $0 = true } })
         let decoder = VideoDecoder()
-        var frames = 0
-        decoder.onFrame = { _ in frames += 1 }
+        let frameCount = OSAllocatedUnfairLock(initialState: 0)
+        let screenshots = ScreenshotSource()
+        decoder.onFrame = { screenshots.update($0); frameCount.withLock { $0 += 1 } }
         decoder.onSample = { recorder.append($0, isKey: $1) }
         decoder.configure(config)
         let start = DispatchTime.now().uptimeNanoseconds
@@ -89,10 +96,12 @@ struct RecordingTest {
         var stats = rusage()
         getrusage(RUSAGE_SELF, &stats)
         times.sort()
+        let frames = frameCount.withLock { $0 }
         print(String(format: "%@ %d frames, CPU %.2f%% of one core, peak RSS %.1f MiB, decode p95 %.2f ms, %.2f s",
                      mode, frames, usage * 100 / elapsed, Double(stats.ru_maxrss) / 1048576,
                      times[times.count * 95 / 100], elapsed))
         precondition(frames == times.count)
+        if mode == "still" { try Screenshots.check(screenshots) }
         let saved = AVURLAsset(url: url)
         let videoCount = try await saved.loadTracks(withMediaType: .video).count
         let audioTracks = try await saved.loadTracks(withMediaType: .audio)

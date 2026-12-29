@@ -171,7 +171,8 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
             systemSymbolName: recording ? "stop.circle.fill" : "camera", accessibilityDescription: capture.label)?
             .withSymbolConfiguration(recording ? .init(paletteColors: [.white, .systemRed]) : .init())
         capture.label = recording ? "Stop Recording" : "Screenshot"
-        capture.toolTip = recording ? "Stop and save the recording" : "Copy and save a screenshot"
+        let sound = session.recordsSound ? "with sound" : "without sound"
+        capture.toolTip = recording ? "Stop and save recording (\(sound))" : "Copy and save a screenshot"
         window?.toolbar?.validateVisibleItems()
     }
 
@@ -264,8 +265,10 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        func add(_ title: String, _ symbol: String, on: Bool = false, _ action: @escaping () -> Void) {
+        menu.autoenablesItems = false
+        func add(_ title: String, _ symbol: String, on: Bool = false, enabled: Bool = true, _ action: @escaping () -> Void) {
             let item = ClosureMenuItem(title: title, run: action)
+            item.isEnabled = enabled
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             item.state = on ? .on : .off
             menu.addItem(item)
@@ -273,10 +276,13 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let session = session, serial = session.device.serial
         add(session.isRecording ? "Stop Recording" : "Record Screen", "record.circle") { session.toggleRecording() }
         if session.device.sharesSound {
-            add("Record Sound Too", "waveform", on: RecordedSound.isOn) { session.toggleRecordedSound() }
+            add("Record Sound Too", "waveform", on: session.recordsSound, enabled: !session.isRecording) {
+                session.toggleRecordedSound()
+            }
         }
         menu.addItem(.separator())
-        add("Play Sound on This Mac", "speaker.wave.2", on: session.hasSound) { session.toggleSound() }
+        add("Play Sound on This Mac", "speaker.wave.2", on: session.hasSound,
+            enabled: session.device.sharesSound && session.state == .live) { session.toggleSound() }
         add("Turn Off Phone's Display", "moon", on: session.isDisplayOff) { session.toggleDisplay() }
         menu.addItem(.separator())
         add("Rotate", "rotate.right") { session.send(.rotate) }

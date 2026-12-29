@@ -143,7 +143,7 @@ final class FilesWindowController: NSWindowController, NSWindowDelegate, NSToolb
         if files.isEmpty { spinner.startAnimation(nil) }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { try PhoneFiles.list(place, on: serial) }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.loading == id else { return }
                 self.isLoading = false
                 self.spinner.stopAnimation(nil)
@@ -216,7 +216,8 @@ final class FilesWindowController: NSWindowController, NSWindowDelegate, NSToolb
             self.session.show(.init(text: "Copying \(file.name) to the Mac", isBusy: true))
             return self.serial
         }
-        let result = Result { try PhoneFiles.copy(file, from: serial, to: url) }
+        // A file promise must deliver the exact URL negotiated with Finder.
+        let result = Result { try PhoneFiles.copy(file, from: serial, to: url, onCollision: .fail) }
         DispatchQueue.main.async {
             switch result {
             case .success: self.session.show(.init(text: "\(file.name) copied", file: url))
@@ -260,7 +261,7 @@ final class FilesWindowController: NSWindowController, NSWindowDelegate, NSToolb
             .appendingPathComponent("streamdroid-\(UUID().uuidString)", isDirectory: true)
     }
 
-    private func copy(_ files: [PhoneFile], to folder: URL, then done: @escaping @MainActor ([URL]) -> Void) {
+    private func copy(_ files: [PhoneFile], to folder: URL, then done: @escaping @MainActor @Sendable ([URL]) -> Void) {
         guard !files.isEmpty else { return }
         session.show(.init(
             text: files.count == 1 ? "Copying \(files[0].name)" : "Copying \(files.count) files", isBusy: true))
@@ -269,9 +270,8 @@ final class FilesWindowController: NSWindowController, NSWindowDelegate, NSToolb
             let result = Result { () -> [URL] in
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 return try files.map { file in
-                    let url = Self.free(folder.appendingPathComponent(file.name))
-                    try PhoneFiles.copy(file, from: serial, to: url)
-                    return url
+                    try PhoneFiles.copy(file, from: serial, to: folder.appendingPathComponent(file.name),
+                                        onCollision: .number)
                 }
             }
             DispatchQueue.main.async {
@@ -281,18 +281,6 @@ final class FilesWindowController: NSWindowController, NSWindowDelegate, NSToolb
                 }
             }
         }
-    }
-
-    /// Never writes over a file that is already there.
-    private nonisolated static func free(_ url: URL) -> URL {
-        var result = url, number = 2
-        let name = url.deletingPathExtension().lastPathComponent, type = url.pathExtension
-        while FileManager.default.fileExists(atPath: result.path) {
-            result = url.deletingLastPathComponent()
-                .appendingPathComponent("\(name) \(number)" + (type.isEmpty ? "" : ".\(type)"))
-            number += 1
-        }
-        return result
     }
 
     // MARK: Toolbar
@@ -384,12 +372,14 @@ private final class FileCell: NSCollectionViewItem {
         view.toolTip = file.detail
         view.setAccessibilityLabel(file.name)
         set(previews.cachedPicture(of: file))
-        guard !isPhoto, file.galleryID != nil || file.type.conforms(to: .image) else { return }
+        guard !isPhoto, file.canPreview else { return }
         let work = BlockOperation()
         work.addExecutionBlock { [weak self, weak work] in
             guard work?.isCancelled == false,
                   let picture = previews.picture(of: file) else { return }
-            DispatchQueue.main.async { if self?.file == file { self?.set(picture) } }
+            DispatchQueue.main.async { [weak self] in
+                if self?.file == file { self?.set(picture) }
+            }
         }
         self.work = work
         Self.pictures.addOperation(work)

@@ -4,19 +4,22 @@ import Foundation
 ///
 /// The wire format is internal to scrcpy and changes between versions, so
 /// `version` must match the bundled `Resources/scrcpy-server`.
-final class ServerLink: @unchecked Sendable {
+final class ServerLink: Sendable {
+    enum Stream { case video, audio }
     static let version = "5.2"
 
-    let sockets: [AdbSocket]
+    let media: AdbSocket
+    let control: AdbSocket?
     private let process: Process
 
-    private init(sockets: [AdbSocket], process: Process) {
-        self.sockets = sockets
+    private init(media: AdbSocket, control: AdbSocket?, process: Process) {
+        self.media = media
+        self.control = control
         self.process = process
     }
 
     /// Blocks until the phone answers. Call it off the main thread.
-    static func open(serial: String, options: [String], sockets count: Int) throws -> ServerLink {
+    static func open(serial: String, options: [String], stream: Stream, startup: AdbOperation) throws -> ServerLink {
         guard let server = Bundle.main.url(forResource: "scrcpy-server", withExtension: nil) else {
             throw AdbError(message: "The phone helper is missing from the app.")
         }
@@ -24,7 +27,7 @@ final class ServerLink: @unchecked Sendable {
         // Our own file name: the server deletes its file when it starts, and a
         // scrcpy run from the terminal uses the default name.
         let remote = "/data/local/tmp/streamdroid-\(id).jar"
-        try Adb.run(["-s", serial, "push", server.path, remote])
+        _ = try Adb.run(Adb.process(["-s", serial, "push", server.path, remote]), operation: startup)
 
         let log = LogTail()
         let process = try Adb.process(
@@ -38,37 +41,47 @@ final class ServerLink: @unchecked Sendable {
             let data = handle.availableData
             if data.isEmpty { handle.readabilityHandler = nil } else { log.append(data) }
         }
+        try startup.check()
         try process.run()
 
-        var opened: [AdbSocket] = []
+        func connect() throws -> AdbSocket {
+            try AdbSocket(serial: serial, service: "localabstract:scrcpy_\(id)", operation: startup)
+        }
+
         do {
-            let deadline = Date().addingTimeInterval(12)
-            while opened.isEmpty {
-                guard process.isRunning, Date() < deadline else {
-                    throw AdbError(message: log.failure ?? "The phone did not answer.")
+            // The first service connection can be refused until app_process
+            // begins listening. After the dummy byte, errors are terminal.
+            let media: AdbSocket
+            while true {
+                try startup.check()
+                guard process.isRunning else { throw AdbError(message: log.failure ?? "The phone did not answer.") }
+                if let socket = try? connect(), (try? socket.read(1, operation: startup)) != nil {
+                    media = socket
+                    break
                 }
-                // The server needs a moment before it listens.
-                if let socket = try? AdbSocket(serial: serial, service: "localabstract:scrcpy_\(id)"),
-                   (try? socket.read(1)) != nil {
-                    opened.append(socket)
-                } else {
-                    Thread.sleep(forTimeInterval: 0.05)
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            let control = stream == .video ? try connect() : nil
+            _ = try media.read(64, operation: startup) // phone name
+            let codec = try media.read(4, operation: startup)
+            switch stream {
+            case .video:
+                guard codec == Data("h264".utf8) else { throw AdbError(message: "The phone could not start H.264 video.") }
+            case .audio:
+                guard codec == Data([0, 0x72, 0x61, 0x77]) else {
+                    throw AdbError(message: "This phone cannot share its sound. It needs Android 11 or later.")
                 }
             }
-            while opened.count < count {
-                opened.append(try AdbSocket(serial: serial, service: "localabstract:scrcpy_\(id)"))
-            }
-            _ = try opened[0].read(64) // the phone's name, which we already know
+            return ServerLink(media: media, control: control, process: process)
         } catch {
-            opened.forEach { $0.close() }
             if process.isRunning { process.terminate() }
             throw error
         }
-        return ServerLink(sockets: opened, process: process)
     }
 
     func close() {
-        sockets.forEach { $0.close() }
+        media.close()
+        control?.close()
         // The server stops by itself and restores what it changed on the phone.
         // Only kill our side if it is still there later.
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [process] in
@@ -102,15 +115,26 @@ enum StreamPacket {
     case config(Data)
     case media(Data, pts: Int64, isKey: Bool)
 
-    static func read(from socket: AdbSocket) throws -> StreamPacket {
-        let header = [UInt8](try socket.read(12))
+    static func read(from socket: AdbSocket, stream: ServerLink.Stream, startup: AdbOperation? = nil) throws -> StreamPacket {
+        let header = [UInt8](try socket.read(12, operation: startup))
         let first = header[0..<8].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         let last = header[8..<12].reduce(0) { $0 << 8 | Int($1) }
         if first >> 63 == 1 {
-            return .size(width: Int(first & 0xffff_ffff), height: last)
+            let width = Int(first & 0xffff_ffff)
+            guard stream == .video, (1...16384).contains(width), (1...16384).contains(last) else {
+                throw AdbError(message: "The phone sent an invalid video size.")
+            }
+            return .size(width: width, height: last)
         }
-        let payload = try socket.read(last)
-        if first >> 62 & 1 == 1 { return .config(payload) }
-        return .media(payload, pts: Int64(first & (1 << 61 - 1)), isKey: first >> 61 & 1 == 1)
+        let config = first >> 62 & 1 == 1
+        // Allow large H.264 keyframes. Configuration and raw stereo PCM are
+        // much smaller. Check the header before allocating the payload.
+        let limit = stream == .video && !config ? 16 * 1024 * 1024 : 1024 * 1024
+        guard (1...limit).contains(last), stream != .audio || (!config && last.isMultiple(of: 4)) else {
+            throw AdbError(message: "The phone sent an invalid media packet.")
+        }
+        let payload = try socket.read(last, operation: startup ?? AdbOperation())
+        if config { return .config(payload) }
+        return .media(payload, pts: Int64(first & ((1 << 61) - 1)), isKey: first >> 61 & 1 == 1)
     }
 }

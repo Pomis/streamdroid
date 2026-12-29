@@ -5,7 +5,7 @@ import VideoToolbox
 /// Turns the phone's H.264 packets into pictures, one in and one out, so no
 /// frame waits for the next one. Used from the stream's reader thread only.
 final class VideoDecoder {
-    var onFrame: (CVPixelBuffer) -> Void = { _ in }
+    var onFrame: @Sendable (CVPixelBuffer) -> Void = { _ in }
     /// Compressed samples, for recording without a second encode.
     var onSample: (CMSampleBuffer, Bool) -> Void = { _, _ in }
     /// Called when the hardware session resets (e.g. after Mac sleep) and needs
@@ -140,20 +140,24 @@ final class VideoDecoder {
     /// Returns NAL body byte ranges separated by 00 00 01 or 00 00 00 01.
     private static func unitRanges(in packet: Data) -> [Range<Int>] {
         var starts: [(code: Int, body: Int)] = []
-        packet.withUnsafeBytes { raw in
+        let valid = packet.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             var i = 0
             while i + 2 < bytes.count {
                 if bytes[i + 2] > 1 {
                     i += 3
                 } else if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                    // Bound the range table as well as the compressed packet.
+                    guard starts.count < 4096 else { return false }
                     starts.append((i > 0 && bytes[i - 1] == 0 ? i - 1 : i, i + 3))
                     i += 3
                 } else {
                     i += 1
                 }
             }
+            return true
         }
+        guard valid else { return [] }
         return starts.indices.compactMap { index in
             let end = index + 1 < starts.count ? starts[index + 1].code : packet.count
             let begin = starts[index].body

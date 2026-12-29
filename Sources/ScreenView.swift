@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import os
 
 /// The phone's screen. Draws the frames and turns Mac input into touches.
 final class ScreenView: NSView, NSMenuItemValidation {
@@ -23,13 +24,18 @@ final class ScreenView: NSView, NSMenuItemValidation {
             NSPasteboard.PasteboardType($0)
         })
 
-        let renderer = video.sampleBufferRenderer
+        // Keep rendering on the reader thread. Serialize access even if a
+        // reconnect overlaps the final callback of the previous decoder.
+        let output = OSAllocatedUnfairLock(uncheckedState: video.sampleBufferRenderer)
         session.onFrame = { [weak session] image in
-            if renderer.status == .failed {
-                renderer.flush()
-                DispatchQueue.main.async { session?.send(.resetVideo) }
+            guard let sample = Self.sample(image) else { return }
+            output.withLockUnchecked { renderer in
+                if renderer.status == .failed {
+                    renderer.flush()
+                    DispatchQueue.main.async { [weak session] in session?.send(.resetVideo) }
+                }
+                renderer.enqueue(sample)
             }
-            if let sample = Self.sample(image) { renderer.enqueue(sample) }
         }
     }
 

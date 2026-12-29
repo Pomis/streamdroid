@@ -15,18 +15,15 @@ final class AudioStream: @unchecked Sendable {
     /// Blocks until the phone answers. The phone goes quiet meanwhile, unless
     /// `phoneKeepsPlaying`, which needs Android 13.
     init(
-        serial: String, plays: Bool, phoneKeepsPlaying: Bool,
-        onSound: @escaping @Sendable (Data, Int64) -> Void, onEnd: @escaping () -> Void
+        serial: String, plays: Bool, phoneKeepsPlaying: Bool, startup: AdbOperation,
+        onSound: @escaping @Sendable (Data, Int64) -> Void, onEnd: @escaping @Sendable () -> Void
     ) throws {
         link = try ServerLink.open(
             serial: serial, options: ["video=false", "control=false", "audio_codec=raw"]
-                + (phoneKeepsPlaying ? ["audio_source=playback", "audio_dup=true"] : []), sockets: 1)
+                + (phoneKeepsPlaying ? ["audio_source=playback", "audio_dup=true"] : []),
+            stream: .audio, startup: startup)
         engine = plays ? AVAudioEngine() : nil
         do {
-            let codec = [UInt8](try link.sockets[0].read(4))
-            guard codec != [0, 0, 0, 0], codec != [0, 0, 0, 1] else {
-                throw AdbError(message: "This phone cannot share its sound. It needs Android 11 or later.")
-            }
             let format = AVAudioFormat(standardFormatWithSampleRate: Self.rate, channels: 2)!
             if let engine {
                 engine.attach(player)
@@ -34,9 +31,10 @@ final class AudioStream: @unchecked Sendable {
                 try engine.start()
                 player.play()
             }
-            Thread { [weak self, socket = link.sockets[0]] in
-                while let packet = try? StreamPacket.read(from: socket) {
+            Thread { [weak self, socket = link.media] in
+                while let packet = try? StreamPacket.read(from: socket, stream: .audio) {
                     guard case let .media(data, pts, _) = packet else { continue }
+                    guard self?.isStopped == false else { break }
                     onSound(data, pts)
                     if plays { self?.play(data, format) }
                 }
@@ -96,21 +94,23 @@ final class AudioStream: @unchecked Sendable {
 @MainActor
 final class SoundSource {
     private var stream: AudioStream?
-    private var isOn = false
-    private var run = 0
+    private var attempt: AdbOperation?
+    private var tap = RecorderTap()
 
     /// `failed` is called when the phone refuses, or stops by itself.
     func start(
         serial: String, plays: Bool, phoneKeepsPlaying: Bool,
-        onSound: @escaping @Sendable (Data, Int64) -> Void, failed: @escaping @MainActor (Error?) -> Void
+        recorder: Recorder?, failed: @escaping @MainActor @Sendable (Error?) -> Void
     ) {
-        guard !isOn else { return }
-        isOn = true
-        run += 1
-        let id = run
+        // Android 11–12 can begin recording an already-playing stream.
+        tap.recorder = recorder
+        guard attempt == nil else { return }
+        let tap = tap
+        let startup = AdbOperation(timeout: 12)
+        attempt = startup
         let end: @Sendable (Error?) -> Void = { error in
             DispatchQueue.main.async {
-                guard self.run == id, self.isOn else { return }
+                guard self.attempt === startup else { return }
                 self.stop()
                 failed(error)
             }
@@ -118,10 +118,10 @@ final class SoundSource {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let stream = try AudioStream(
-                    serial: serial, plays: plays, phoneKeepsPlaying: phoneKeepsPlaying,
-                    onSound: onSound, onEnd: { end(nil) })
+                    serial: serial, plays: plays, phoneKeepsPlaying: phoneKeepsPlaying, startup: startup,
+                    onSound: { tap.recorder?.append(sound: $0, pts: $1) }, onEnd: { end(nil) })
                 DispatchQueue.main.async {
-                    guard self.run == id, self.isOn else { return stream.stop() }
+                    guard self.attempt === startup else { return stream.stop() }
                     self.stream = stream
                 }
             } catch { end(error) }
@@ -129,7 +129,11 @@ final class SoundSource {
     }
 
     func stop() {
-        isOn = false
+        guard let attempt else { return }
+        tap.recorder = nil
+        tap = RecorderTap()
+        attempt.cancel()
+        self.attempt = nil
         stream?.stop()
         stream = nil
     }

@@ -1,0 +1,45 @@
+name: StreamDroid
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen ffmpeg
+      - name: Check the bundled scrcpy server
+        run: shasum -a 256 -c scripts/scrcpy-server.sha256
+      - name: Build and verify the universal app
+        run: |
+          ./scripts/build.sh
+          for arch in arm64 x86_64; do
+            lipo build/StreamDroid.app/Contents/MacOS/StreamDroid -verify_arch "$arch"
+          done
+          codesign --verify --strict build/StreamDroid.app
+      - name: Check debug-only code
+        run: xcrun swiftc -swift-version 6 -D DEBUG -typecheck Sources/*.swift
+      - run: ./scripts/test_reliability.sh
+      - run: ./scripts/test_performance.sh
+
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager 'platforms;android-36' 'build-tools;36.0.0'"
+      - run: ./scripts/build_preview.sh --check

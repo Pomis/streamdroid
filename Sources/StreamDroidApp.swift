@@ -40,7 +40,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // It stays in the menu bar.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { PhoneWindows.shared.closeAll() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        DeviceStore.shared.onChange = { _ in }
+        PhoneWindows.shared.closeAll()
+        guard Recorder.isSaving else { return .terminateNow }
+        Recorder.whenSaved { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
 }
 
 struct PhonesView: View {
