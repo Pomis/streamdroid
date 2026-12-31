@@ -29,6 +29,7 @@ jobs:
         run: xcrun swiftc -swift-version 6 -D DEBUG -typecheck Sources/*.swift
       - run: ./scripts/test_reliability.sh
       - run: ./scripts/test_performance.sh
+      - run: ./scripts/test_screenshot_preview.sh
       - run: ./scripts/test_foldables.sh
       - run: ./scripts/benchmark_mirror.sh --check
 

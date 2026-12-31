@@ -23,21 +23,42 @@ struct Screenshot: Sendable {
     let fallback: CIImage?
     private static let context = CIContext(options: [.cacheIntermediates: false])
 
-    struct Picture {
+    struct Picture: Sendable {
         let png: Data
         let fromMirror: Bool
+        let thumbnail: CGImage?
+
+        // Decode on the capture queue. ImageIO can validate the phone's PNG
+        // and make the small Retina preview in the same pass.
+        fileprivate init?(png: Data, fromMirror: Bool) {
+            self.png = png
+            self.fromMirror = fromMirror
+            guard let source = CGImageSourceCreateWithData(png as CFData, nil),
+                  CGImageSourceGetStatus(source) == .statusComplete else { return nil }
+            thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 288,
+                kCGImageSourceShouldCacheImmediately: true,
+            ] as CFDictionary)
+            // Thumbnail generation must never prevent saving a valid original.
+            if thumbnail == nil && CGImageSourceCreateImageAtIndex(source, 0, [
+                kCGImageSourceShouldCacheImmediately: true,
+            ] as CFDictionary) == nil { return nil }
+            guard CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
+        }
     }
 
     func capture(serial: String, useDefaultDisplay: Bool = true, run: ([String]) throws -> Data = Adb.run) throws -> Picture {
         // A non-PTY shell keeps Android's stderr separate from binary stdout.
         if useDefaultDisplay, let reply = try? run(["-s", serial, "shell", "-T", "screencap", "-p"]),
-           let png = Self.phonePNG(reply) {
-            return Picture(png: png, fromMirror: false)
+           let png = Self.phonePNG(reply), let picture = Picture(png: png, fromMirror: false) {
+            return picture
         }
         guard let fallback, let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let png = Self.context.pngRepresentation(of: fallback, format: .RGBA8, colorSpace: space)
+              let png = Self.context.pngRepresentation(of: fallback, format: .RGBA8, colorSpace: space),
+              let picture = Picture(png: png, fromMirror: true)
         else { throw AdbError(message: "No picture available. Wait for the phone screen and try again.") }
-        return Picture(png: png, fromMirror: true)
+        return picture
     }
 
     /// Older phones may still mix diagnostics into the stream. Keep the
@@ -48,11 +69,6 @@ struct Screenshot: Sendable {
         guard let start = reply.range(of: header),
               let finish = reply.range(of: end, options: .backwards),
               finish.lowerBound > start.upperBound else { return nil }
-        let png = reply[start.lowerBound..<finish.upperBound]
-        guard let source = CGImageSourceCreateWithData(png as CFData, nil),
-              CGImageSourceGetStatus(source) == .statusComplete,
-              CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) != nil,
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { return nil }
-        return png
+        return reply[start.lowerBound..<finish.upperBound]
     }
 }

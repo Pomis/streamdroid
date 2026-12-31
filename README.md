@@ -20,8 +20,12 @@ controls. You need `adb` on your Mac. The scrcpy desktop app is optional.
 - Drop an APK on the window to install it, or any other file to put it in Downloads.
 - Open Files (the folder button) and drag the phone's photos and downloads to the Mac.
 - Paste a picture copied on the Mac. It is saved in the phone's gallery.
-- Press ⌘S to copy and save a full-resolution screenshot. If the phone can’t
-  provide one, StreamDroid saves the mirrored frame instead.
+- Press ⌘S or click the camera to copy and save a screenshot. The phone
+  window flashes and a thumbnail appears in the lower left. Drag it to
+  Finder or another app to copy the full PNG, or click it to reveal the file.
+  Hover to keep the thumbnail visible past five seconds. If the phone can’t
+  provide a full-resolution screenshot, StreamDroid saves the mirrored frame
+  and tells you.
 - Press ⌘R to start or stop recording. Choose **Record Sound Too** before you
   start. That choice stays with the recording even if another phone changes it.
 - Play the phone's sound on the Mac (Android 11 and later).
@@ -119,6 +123,11 @@ and screenshot fallback. The silent test jumps the timestamps forward by 30 minu
 CPU, peak memory and decode times cover the decoder and recorder on the Mac.
 Pass an emulator serial to also check reconnects, downloads and media previews, for example
 `./scripts/test_performance.sh emulator-5554`.
+
+Run `./scripts/test_screenshot_preview.sh` to check the thumbnail, rotation,
+hover, dismissal, clipboard and drag contents. Pass an emulator serial to
+test a live screenshot instead. Both modes use temporary files and private
+pasteboards.
 
 Run `./scripts/test_foldables.sh` for offline decoder, window placement,
 and reopen tests. The test replays Fold and Flip screen sizes, including

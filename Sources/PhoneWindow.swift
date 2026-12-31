@@ -46,6 +46,7 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private let screen: ScreenView
     private let onClose: () -> Void
     private var status: NSView!
+    private weak var preview: ScreenshotPreview?
     /// Takes a screenshot, or stops the recording while there is one.
     private let capture = NSToolbarItem(itemIdentifier: .init("capture"))
     private(set) var files: FilesWindowController?
@@ -91,14 +92,25 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
                 view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             ])
         }
+        // Let fallback and error messages clear the screenshot thumbnail.
+        let noticeBottom = notice.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)
+        noticeBottom.priority = .defaultLow
         NSLayoutConstraint.activate([
             notice.centerXAnchor.constraint(equalTo: content.centerXAnchor),
-            notice.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            noticeBottom,
             notice.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -24),
         ])
         window.contentView = content
         window.initialFirstResponder = screen
 
+        session.onShutter = { [weak screen] in screen?.flash() }
+        session.onScreenshot = { [weak self, weak notice] image, png, file in
+            guard let self, let content = self.window?.contentView, let notice else { return }
+            self.preview?.removeFromSuperview()
+            let preview = ScreenshotPreview(thumbnail: image, png: png, file: file)
+            self.preview = preview
+            preview.show(in: content, below: notice)
+        }
         session.onChange = { [weak self] in self?.refresh() }
         session.onResize = { [weak self] in self?.fit($0) }
         session.acceptsClipboard = { [weak self] in self?.window?.isKeyWindow ?? false }
@@ -154,6 +166,8 @@ final class PhoneWindowController: NSWindowController, NSWindowDelegate, NSToolb
 
     func windowWillClose(_ notification: Notification) {
         rememberFrame()
+        session.onScreenshot = nil
+        preview?.removeFromSuperview()
         files?.close()
         session.close()
         onClose()

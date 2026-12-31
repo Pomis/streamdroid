@@ -1,10 +1,12 @@
 import AppKit
 import AVFoundation
+import MediaAccessibility
 import os
 
 /// The phone's screen. Draws the frames and turns Mac input into touches.
 final class ScreenView: NSView, NSMenuItemValidation {
     private let video = AVSampleBufferDisplayLayer()
+    private let shutter = CALayer()
     private let session: PhoneSession
 
     /// Where each virtual finger is, in video pixels.
@@ -21,6 +23,9 @@ final class ScreenView: NSView, NSMenuItemValidation {
         layer?.backgroundColor = .black
         video.videoGravity = .resizeAspect
         layer?.addSublayer(video)
+        shutter.opacity = 0
+        shutter.backgroundColor = NSColor.white.cgColor
+        layer?.addSublayer(shutter)
         registerForDraggedTypes([.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map {
             NSPasteboard.PasteboardType($0)
         })
@@ -59,7 +64,21 @@ final class ScreenView: NSView, NSMenuItemValidation {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         video.frame = bounds
+        shutter.frame = bounds
         CATransaction.commit()
+    }
+
+    /// Acknowledge the key press immediately, even over a slow Wi-Fi link.
+    /// The flash is local to the Mac and never part of a capture or recording.
+    func flash() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, !MADimFlashingLightsEnabled(),
+              shutter.animation(forKey: "flash") == nil else { return }
+        let flash = CABasicAnimation(keyPath: "opacity")
+        flash.fromValue = 0.65
+        flash.toValue = 0
+        flash.duration = 0.22
+        flash.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        shutter.add(flash, forKey: "flash")
     }
 
     override var isFlipped: Bool { true }
@@ -250,6 +269,8 @@ final class ScreenView: NSView, NSMenuItemValidation {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard session.state == .live else { return [] }
+        // A cancelled drag back onto the same phone should not upload the screenshot.
+        if let source = sender.draggingSource as? NSView, source.window === window { return [] }
         highlight(true)
         return .copy
     }

@@ -27,6 +27,8 @@ final class PhoneSession {
     private(set) var isDisplayOff = false
 
     @ObservationIgnored var onChange: () -> Void = {}
+    @ObservationIgnored var onShutter: () -> Void = {}
+    @ObservationIgnored var onScreenshot: ((CGImage, Data, URL) -> Void)?
     @ObservationIgnored var onInputReset: () -> Void = {}
     @ObservationIgnored var onResize: (CGSize) -> Void = { _ in }
     /// Takes clipboard text from the phone only while its window is in use.
@@ -278,32 +280,42 @@ final class PhoneSession {
         return folder.appendingPathComponent("\(name) \(Self.timestamp()).\(type)")
     }
 
-    func takeScreenshot() {
+    func takeScreenshot(to destination: URL? = nil, clipboard: NSPasteboard = .general) {
         guard state == .live, let screenshots = connection?.screenshots else {
             return show(Notice(text: "Wait for the phone to connect."))
         }
+        onShutter()
         // Android screencap defaults to the main panel and uses physical
         // IDs, unlike the logical IDs used by scrcpy.
-        let serial = device.serial, url = captureURL("png"), shot = screenshots.snapshot()
+        let serial = device.serial, url = destination ?? captureURL("png"), shot = screenshots.snapshot()
         let useDefaultDisplay = displayID == 0
-        captureQueue.async { [weak self] in
+        // Complete the requested save and copy even if the window closes.
+        let finish: @MainActor @Sendable (Result<(Screenshot.Picture, URL), Error>) -> Void = { [self] result in
+            switch result {
+            case let .success((picture, saved)):
+                finishScreenshot(picture, saved: saved, clipboard: clipboard)
+            case let .failure(error): show(Notice(text: error.localizedDescription))
+            }
+        }
+        captureQueue.async {
             let result = Result {
                 let picture = try shot.capture(serial: serial, useDefaultDisplay: useDefaultDisplay)
                 let saved = try StagedFile.save(picture.png, to: url)
                 return (picture, saved)
             }
-            DispatchQueue.main.async { [weak self] in
-                switch result {
-                case let .success((picture, saved)):
-                    let clipboard = NSPasteboard.general
-                    clipboard.clearContents()
-                    let copied = clipboard.setData(picture.png, forType: .png)
-                    let source = picture.fromMirror ? "Mirrored frame" : "Screenshot"
-                    self?.show(Notice(text: source + (copied ? " copied and saved" : " saved"), file: saved))
-                case let .failure(error): self?.show(Notice(text: error.localizedDescription))
-                }
-            }
+            DispatchQueue.main.async { finish(result) }
         }
+    }
+
+    func finishScreenshot(_ picture: Screenshot.Picture, saved: URL, clipboard: NSPasteboard) {
+        clipboard.clearContents()
+        let copied = clipboard.setData(picture.png, forType: .png)
+        if let thumbnail = picture.thumbnail, let onScreenshot {
+            onScreenshot(thumbnail, picture.png, saved)
+            if copied && !picture.fromMirror { return }
+        }
+        let source = picture.fromMirror ? "Mirrored frame" : "Screenshot"
+        show(Notice(text: source + (copied ? " copied and saved" : " saved"), file: saved))
     }
 
     func toggleRecording() {
